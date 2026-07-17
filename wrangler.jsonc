@@ -1,0 +1,63 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "podgres",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-07-12",
+	"compatibility_flags": [
+		"nodejs_compat"
+	],
+	"containers": [
+		{
+			"name": "postgres",
+			"class_name": "PodgresSandbox",
+			"image": "./Dockerfile",
+			"instance_type": "standard-1",
+			"max_instances": 500,
+		},
+	],
+	"durable_objects": {
+		"bindings": [
+			{
+				"name": "PODGRES_DO",
+				"class_name": "PodgresDO",
+			},
+			{
+				"name": "PODGRES_SANDBOX",
+				"class_name": "PodgresSandbox",
+			},
+		],
+	},
+	"migrations": [
+		{
+			"tag": "v1-init",
+			"new_sqlite_classes": [
+				"PodgresDO",
+				"PodgresSandbox"
+			],
+		},
+	],
+	"r2_buckets": [
+		{
+			"binding": "ARCHIVE",
+			"bucket_name": "podgres-archive",
+		},
+	],
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "podgres-meta",
+			"database_id": "53e68a79-4477-49d3-baa7-4ffffaeeab8c",
+		},
+	],
+	"vars": {
+		"CF_ACCOUNT_ID": "88e691811313b7b6f9ffc8b1f25b64e0",
+		"SANDBOX_LOG_LEVEL": "debug",
+		"SANDBOX_INSTANCE_TIMEOUT_MS": "180000",
+		"SANDBOX_PORT_TIMEOUT_MS": "180000",
+		"SANDBOX_TRANSPORT": "rpc",
+	},
+	"observability": {
+		"enabled": true,
+		"head_sampling_rate": 1,
+	},
+}
