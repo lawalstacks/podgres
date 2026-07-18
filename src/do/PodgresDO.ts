@@ -91,7 +91,7 @@ export class PodgresDO extends DurableObject<Env> {
 				totalSpent: 0,
 			});
 
-			console.log(`[PodgresDO] Successfully provisioned ${clientId}`);
+			console.log(`[PodgresDO] Successfully provisioned ${clientId}`, JSON.stringify(info));
 		} catch (err: any) {
 			console.error(`[PodgresDO] Provisioning failed for ${clientId}:`, err.message);
 			await db.update(databases).set({ status: 'failed' }).where(eq(databases.id, dbId));

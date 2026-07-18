@@ -81,7 +81,7 @@ func hasMultipleStatements(s string) bool {
 	if strings.HasPrefix(s, "BEGIN") || strings.HasPrefix(s, "START") {
 		return true
 	}
-	idx := strings.LastIndex(s, ";")
+	idx := strings.Index(s, ";")
 	if idx < 0 {
 		return false
 	}

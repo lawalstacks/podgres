@@ -51,6 +51,22 @@ app.get('/databases/:clientId', async (c) => {
 	return response as any;
 });
 
+app.get('/databases/:clientId/debug', async (c) => {
+	const clientId = c.req.param('clientId');
+	const sandboxId = c.env.PODGRES_SANDBOX.idFromName(clientId);
+	const sandboxStub = c.env.PODGRES_SANDBOX.get(sandboxId);
+	const response = await sandboxStub.fetch('http://do/status');
+	return response as any;
+});
+
+app.post('/databases/:clientId/stop', async (c) => {
+	const clientId = c.req.param('clientId');
+	const sandboxId = c.env.PODGRES_SANDBOX.idFromName(clientId);
+	const sandboxStub = c.env.PODGRES_SANDBOX.get(sandboxId);
+	const response = await sandboxStub.fetch('http://do/stop', { method: 'POST' });
+	return response as any;
+});
+
 app.delete('/databases/:clientId', async (c) => {
 	const clientId = c.req.param('clientId');
 	const id = c.env.PODGRES_DO.idFromName(clientId);

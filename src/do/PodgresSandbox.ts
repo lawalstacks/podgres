@@ -52,6 +52,15 @@ export class PodgresSandbox extends Sandbox {
 				return Response.json({ status: 'unknown' });
 			}
 
+			if (url.pathname === '/stop' && request.method === 'POST') {
+				const clientId = (await this.doState.storage.get<any>('provision_config'))?.clientId;
+				if (clientId) await this.setupWalGEnv(clientId);
+				await this.exec(`. /etc/wal-g.env && PGHOST=127.0.0.1 PGPORT=${PG_PORT} PGUSER=postgres timeout 30 wal-g backup-push ${PGDATA} --verify 2>&1`).catch(() => {});
+				const r = Response.json({ status: 'stopped' });
+				this.doState.waitUntil(this.destroy());
+				return r;
+			}
+
 			if (url.pathname === '/destroy' && request.method === 'POST') {
 				return await this.handleDestroy();
 			}
@@ -81,6 +90,26 @@ export class PodgresSandbox extends Sandbox {
 		return { user, password: pass };
 	}
 
+	private async setupWalGEnv(clientId: string): Promise<void> {
+		const env = this.env as Env;
+		const walGEnv = [
+			`export WALG_S3_PREFIX=s3://podgres-archive/clients/${clientId}`,
+			'export WALG_COMPRESSION_METHOD=lz4',
+			`export AWS_ACCESS_KEY_ID='${env.R2_ACCESS_KEY_ID}'`,
+			`export AWS_SECRET_ACCESS_KEY='${env.R2_SECRET_ACCESS_KEY}'`,
+			`export AWS_ENDPOINT=https://${env.CF_ACCOUNT_ID}.r2.cloudflarestorage.com`,
+			'export AWS_REGION=auto',
+		].join('\n');
+		await this.writeFile('/etc/wal-g.env', walGEnv);
+
+		const wrapper = `#!/bin/sh
+. /etc/wal-g.env
+exec /usr/local/bin/wal-g "$@"
+`;
+		await this.writeFile('/usr/local/bin/wal-g-wrapper.sh', wrapper);
+		await this.exec('chmod +x /usr/local/bin/wal-g-wrapper.sh');
+	}
+
 	private async doProvision(clientId: string, region: Region): Promise<void> {
 		const env = this.env as Env;
 
@@ -88,41 +117,23 @@ export class PodgresSandbox extends Sandbox {
 			console.log(`[PodgresSandbox] Provisioning client=${clientId} region=${region}`);
 
 			// ── 1. WAL-G env + wrapper ──
-			const walGEnv = [
-				`export WALG_S3_PREFIX=s3://podgres-archive/clients/${clientId}`,
-				'export WALG_COMPRESSION_METHOD=lz4',
-				`export AWS_ACCESS_KEY_ID=${env.R2_ACCESS_KEY_ID}`,
-				`export AWS_SECRET_ACCESS_KEY=${env.R2_SECRET_ACCESS_KEY}`,
-				`export AWS_ENDPOINT_URL=https://${env.CF_ACCOUNT_ID}.r2.cloudflarestorage.com`,
-				'export AWS_REGION=auto',
-				'export PGHOST=127.0.0.1',
-				`export PGPORT=${PG_PORT}`,
-				'export PGUSER=postgres',
-				'export PGDATABASE=postgres',
-			].join('\n');
-			await this.writeFile('/etc/wal-g.env', walGEnv);
+			await this.setupWalGEnv(clientId);
 
-			const wrapper = `#!/bin/sh
-. /etc/wal-g.env
-exec /usr/local/bin/wal-g "$@"
-`;
-			await this.writeFile('/usr/local/bin/wal-g-wrapper.sh', wrapper);
-			await this.exec('chmod +x /usr/local/bin/wal-g-wrapper.sh');
+			// ── 2. Check R2 for backup, then initdb or restore ──
+			const backupList = await env.ARCHIVE.list({ prefix: `clients/${clientId}/basebackups_005/`, limit: 1 });
+			const hasBackup = backupList.objects.length > 0;
+			console.log(`[PodgresSandbox] client=${clientId} hasBackup=${hasBackup}`);
 
-			// ── 2. First boot or cold start ──
-			const versionCheck = await this.exec(`su - postgres -c "test -f ${PGDATA}/PG_VERSION && echo exists || echo missing"`);
-			const isFirstBoot = versionCheck.stdout.trim() !== 'exists';
-
-			if (isFirstBoot) {
-				await this.exec(`su - postgres -c "initdb -D ${PGDATA}"`);
-				await this.writeFile(`${PGDATA}/postgresql.conf`, generatePostgresConf(clientId));
-				await this.exec(`chown postgres:postgres ${PGDATA}/postgresql.conf`);
-			} else {
+			if (hasBackup) {
 				await this.exec(`su - postgres -c "mkdir -p ${PGDATA}"`);
 				await this.exec(`. /etc/wal-g.env && wal-g backup-fetch ${PGDATA} LATEST`);
 				await this.writeFile(`${PGDATA}/postgresql.conf`, generatePostgresConf(clientId));
-				await this.exec(`chown postgres:postgres ${PGDATA}/postgresql.conf`);
+				await this.exec(`chown -R postgres:postgres ${PGDATA}`);
 				await this.exec(`touch ${PGDATA}/recovery.signal`);
+			} else {
+				await this.exec(`su - postgres -c "initdb -D ${PGDATA}"`);
+				await this.writeFile(`${PGDATA}/postgresql.conf`, generatePostgresConf(clientId));
+				await this.exec(`chown postgres:postgres ${PGDATA}/postgresql.conf`);
 			}
 
 			// ── 3. Start Postgres ──
@@ -137,13 +148,18 @@ exec /usr/local/bin/wal-g "$@"
 				await new Promise((r) => setTimeout(r, 1000));
 			}
 
-			if (isFirstBoot) {
+			let backupError: string | null = null;
+			if (!hasBackup) {
 				await this.createQueryUser();
-				const bp = await this.exec(`. /etc/wal-g.env && wal-g backup-push ${PGDATA} --verify 2>&1`);
+				const bp = await this.exec(
+					`. /etc/wal-g.env && PGHOST=127.0.0.1 PGPORT=${PG_PORT} PGUSER=postgres timeout 30 wal-g backup-push ${PGDATA} --verify 2>&1`
+				);
 				if (bp.exitCode !== 0) {
-					console.error(`[PodgresSandbox] wal-g backup-push failed: ${bp.stderr || bp.stdout}`);
+					backupError = (bp.stderr || bp.stdout || 'unknown error').trim();
+					console.error(`[PodgresSandbox] wal-g backup-push failed: ${backupError}`);
 				} else {
 					console.log(`[PodgresSandbox] wal-g backup-push ok: ${bp.stdout?.slice(0, 200)}`);
+					await this.doState.storage.put('has_backup', true);
 				}
 			} else {
 				for (let i = 0; i < 60; i++) {
@@ -168,7 +184,7 @@ exec /usr/local/bin/wal-g "$@"
 
 			const user = 'podgres';
 
-			const result = {
+			const result: Record<string, any> = {
 				clientId,
 				region,
 				status: 'active',
@@ -176,6 +192,7 @@ exec /usr/local/bin/wal-g "$@"
 				type: 'http-query',
 				note: 'Direct psql access requires cloudflared or Spectrum. Use POST /query for SQL.',
 			};
+			if (backupError) result.backupWarning = backupError;
 
 			await this.doState.storage.put('provision_result', result);
 			console.log(`[PodgresSandbox] Provisioned ${clientId}`);
@@ -185,9 +202,45 @@ exec /usr/local/bin/wal-g "$@"
 		}
 	}
 
+	private async ensurePostgres(clientId: string): Promise<void> {
+		const pgCheck = await this.exec(`su - postgres -c "pg_isready -h 127.0.0.1 -p ${PG_PORT} -q && echo ready || echo not_ready"`);
+		if (pgCheck.stdout.trim() === 'ready') return;
+
+		console.log(`[PodgresSandbox] Postgres not running, restoring from backup...`);
+		const hasBackup = (await this.doState.storage.get<boolean>('has_backup')) ?? false;
+		if (!hasBackup) throw new Error('No backup available for restore');
+
+		await this.setupWalGEnv(clientId);
+		await this.exec(`su - postgres -c "mkdir -p ${PGDATA}"`);
+		await this.exec(`. /etc/wal-g.env && wal-g backup-fetch ${PGDATA} LATEST`);
+		await this.writeFile(`${PGDATA}/postgresql.conf`, generatePostgresConf(clientId));
+		await this.exec(`chown -R postgres:postgres ${PGDATA}`);
+		await this.exec(`touch ${PGDATA}/recovery.signal`);
+
+		const pgStart = await this.exec(`su - postgres -c "pg_ctl -D ${PGDATA} -l /tmp/pg.log -o '-p ${PG_PORT} -k /tmp' start"`);
+		if (pgStart.exitCode !== 0) throw new Error(`pg_ctl restore failed`);
+
+		for (let i = 0; i < 60; i++) {
+			const ready = await this.exec(`su - postgres -c "pg_isready -h 127.0.0.1 -p ${PG_PORT} -q && echo ready || echo waiting"`);
+			if (ready.stdout.trim() === 'ready') break;
+			await new Promise((r) => setTimeout(r, 1000));
+		}
+
+		const bd = await this.exec('pgbouncer -d /etc/pgbouncer/pgbouncer.ini 2>/tmp/bouncer.log; echo EXIT=$?');
+		if (bd.exitCode !== 0) {
+			const bLog = await this.exec('cat /tmp/bouncer.log');
+			console.error(`[PodgresSandbox] pgbouncer restore failed: ${bLog.stdout || bd.stderr}`);
+		}
+
+		console.log(`[PodgresSandbox] Postgres restored from backup`);
+	}
+
 	private async handleQuery(request: Request): Promise<Response> {
 		const result = await this.doState.storage.get<any>('provision_result');
 		if (!result) return Response.json({ error: 'Not provisioned' }, { status: 400 });
+
+		const clientId = result.clientId as string;
+		await this.ensurePostgres(clientId);
 
 		const { sql, params } = await request.json() as { sql: string; params?: any[] };
 		if (!sql) return Response.json({ error: 'sql is required' }, { status: 400 });
@@ -212,7 +265,7 @@ exec /usr/local/bin/wal-g "$@"
 
 	private async handleDestroy(): Promise<Response> {
 		try {
-			const bp = await this.exec('. /etc/wal-g.env && wal-g backup-push ' + PGDATA + ' --verify 2>&1');
+			const bp = await this.exec(`. /etc/wal-g.env && PGHOST=127.0.0.1 PGPORT=${PG_PORT} PGUSER=postgres timeout 30 wal-g backup-push ${PGDATA} --verify 2>&1`);
 			if (bp.exitCode !== 0) {
 				console.error(`[PodgresSandbox] destroy wal-g failed: ${bp.stderr || bp.stdout}`);
 			}
