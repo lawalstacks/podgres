@@ -12,6 +12,7 @@ RUN apt-get update && apt-get install -y curl gnupg lsb-release login \
     > /etc/apt/sources.list.d/pgdg.list \
     && apt-get update && apt-get install -y \
     postgresql-16 \
+    postgresql-contrib-16 \
     postgresql-client-16 \
     pgbouncer \
     && rm -rf /var/lib/apt/lists/* \

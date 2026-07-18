@@ -21,6 +21,11 @@ function generatePostgresConf(clientId: string): string {
 		"dynamic_shared_memory_type = 'mmap'",
 		"unix_socket_directories = '/tmp'",
 		'max_connections = 50',
+		'shared_preload_libraries = \'pg_stat_statements\'',
+		'compute_query_id = auto',
+		'pg_stat_statements.max = 10000',
+		'pg_stat_statements.track = top',
+		'pg_stat_statements.track_planning = on',
 	].join('\n');
 }
 
@@ -151,6 +156,8 @@ exec /usr/local/bin/wal-g "$@"
 			let backupError: string | null = null;
 			if (!hasBackup) {
 				await this.createQueryUser();
+				await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements;'"`);
+				await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d template1 -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements;'"`);
 				const bp = await this.exec(
 					`. /etc/wal-g.env && PGHOST=127.0.0.1 PGPORT=${PG_PORT} PGUSER=postgres timeout 30 wal-g backup-push ${PGDATA} --verify 2>&1`
 				);
@@ -225,6 +232,9 @@ exec /usr/local/bin/wal-g "$@"
 			if (ready.stdout.trim() === 'ready') break;
 			await new Promise((r) => setTimeout(r, 1000));
 		}
+
+		await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements;'"`);
+		await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d template1 -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements;'"`);
 
 		const bd = await this.exec('pgbouncer -d /etc/pgbouncer/pgbouncer.ini 2>/tmp/bouncer.log; echo EXIT=$?');
 		if (bd.exitCode !== 0) {

@@ -1,7 +1,7 @@
 # Podgres — Edge Database for Cloudflare Workers
 
 **Status**: Implementation  
-**Date**: 2026-07-15  
+**Date**: 2026-07-18  
 **Author**: Miiglu LTD
 
 ---
@@ -40,11 +40,6 @@ Cloudflare's edge only forwards HTTP/HTTPS on free plans. Direct TCP (psql) requ
 │  │                                         │ pgx               │   │
 │  │                                         ▼                   │   │
 │  │                                   ┌──────────┐              │   │
-│  │                                   │PgBouncer │              │   │
-│  │                                   │:5432     │              │   │
-│  │                                   └────┬─────┘              │   │
-│  │                                        │                    │   │
-│  │                                   ┌────▼─────┐              │   │
 │  │                                   │PostgreSQL│              │   │
 │  │                                   │16 :5433  │              │   │
 │  │                                   │local NVMe│              │   │
@@ -53,6 +48,8 @@ Cloudflare's edge only forwards HTTP/HTTPS on free plans. Direct TCP (psql) requ
 │  │                                   ┌────▼─────┐              │   │
 │  │                                   │  WAL-G   │──▶ R2 (S3)  │   │
 │  │                                   └──────────┘              │   │
+│  │                                                             │   │
+│  │  PgBouncer (:5432) — for future psql/ORM connections        │   │
 │  └────────────────────────────────────────────────────────────┘   │
 │                                                                   │
 │  Control Plane (Worker)                                           │
@@ -67,11 +64,13 @@ Cloudflare's edge only forwards HTTP/HTTPS on free plans. Direct TCP (psql) requ
 ### Connectivity Matrix
 
 | Interface | Works now? | User setup | Use case |
-|---|---|---|---|
+|---|---|---|---|---|
 | HTTP Query API (`POST /query`) | ✅ Free | None | Apps, Workers, curl |
 | sql-bridge (Go) query engine | ✅ Free | None | Production-grade SQL→JSON |
+| Multi-statement SQL | ✅ Free | None | Batch DDL/DML in one request |
+| Transactions (BEGIN/COMMIT) | ✅ Free | None | Atomic multi-statement ops |
 | Outerbase Studio (web SQL) | 🔜 Future | None | Browser-based DB admin |
-| psql via cloudflared | ✅ Free | Install cloudflared | Power users, debugging |
+| psql via cloudflared | TBD | Install cloudflared | Power users, debugging |
 | Direct psql (no client) | ❌ Needs Spectrum ($25/mo) | None | Production launch |
 
 ---
@@ -112,9 +111,14 @@ Content-Type: application/json
 2. Worker fetches the DO stub for the client's database
 3. DO writes `{sql, params}` to `/tmp/podgres_query.json` inside the container
 4. DO execs `sql-bridge -file /tmp/podgres_query.json`
-5. sql-bridge (Go + pgx) connects to PgBouncer on :5432, executes parameterized query
+5. sql-bridge (Go + pgx) connects to Postgres on :5433 directly, executes parameterized query
 6. pgx maps Postgres types to native Go types, serializes to JSON
 7. DO parses stdout JSON, returns to client
+
+### Multi-statement & Transactions
+- Multi-statement SQL (e.g. `CREATE TABLE; INSERT; SELECT`) is detected by sql-bridge and executed via the simple query protocol, returning an array of per-statement results
+- Transactions (`BEGIN; ...; COMMIT;`) work natively — all statements in a single request share the same connection
+- Single statements with params use the extended query protocol (prepared statements) for type safety and injection prevention
 
 ### Type Mapping (production-grade)
 
@@ -149,36 +153,52 @@ This is a significant improvement over CSV parsing which flattens everything to 
 
 ```typescript
 // Inside doProvision():
-// 1. initdb → fresh Postgres cluster
-// 2. postgresql.conf (WAL archiving)
-// 3. WAL-G env + wrapper script
+// 1. setupWalGEnv() — write WAL-G env + wrapper script
+// 2. Check R2 for existing backup (backupList from env.ARCHIVE)
+// 3a. If backup exists: backup-fetch LATEST → recovery.signal → chown
+// 3b. If no backup: initdb → postgresql.conf
 // 4. Start Postgres on :5433
 // 5. Wait pg_isready
-// 6. Create user + database
-// 7. WAL-G backup-push (initial base backup → R2)
+// 6. If fresh: create user + database, WAL-G backup-push
+// 7. If restored: wait for recovery to complete
 // 8. Start PgBouncer on :5432
-// 9. Query API is live (sql-bridge → PgBouncer → Postgres)
+// 9. Query API is live (sql-bridge → Postgres)
 ```
 
-### Cold Start (After Sleep)
+### Cold Start / Restore (After Container Eviction)
 
 ```typescript
-// On wake:
-// 1. Check PGDATA presence
-// 2. If missing: WAL-G backup-fetch LATEST → recovery
-// 3. If present: start Postgres normally
-// 4. Wait pg_isready
-// 5. Start PgBouncer
-// 6. Query API is live
+// In handleQuery() — ensurePostgres(clientId):
+// 1. Check pg_isready — if Postgres is running, proceed
+// 2. If not running: verify has_backup flag in DO storage
+// 3. setupWalGEnv() — recreate env files (fresh container has no state)
+// 4. WAL-G backup-fetch PGDATA LATEST
+// 5. Write postgresql.conf + recovery.signal + chown
+// 6. pg_ctl start — Postgres replays WAL in recovery mode
+// 7. Wait pg_isready (up to 60s for recovery)
+// 8. Start PgBouncer
+// 9. Query API is live
 ```
 
-### Graceful Shutdown
+### Graceful Shutdown (stop endpoint)
 
 ```typescript
-// On destroy or idle:
+// POST /v1/databases/:id/stop:
+// 1. setupWalGEnv() — recreate env files
+// 2. WAL-G backup-push (final base backup → R2)
+// 3. destroy() — fully evict container
+// Next query triggers restore from R2
+```
+
+### Full Destroy
+
+```typescript
+// POST /v1/databases/:id/destroy:
 // 1. WAL-G backup-push (final base backup → R2)
 // 2. pg_ctl stop -m fast
-// 3. destroy()
+// 3. pkill pgbouncer
+// 4. destroy() — remove container
+// 5. PodgresDO: soft-delete D1 row, delete R2 objects
 ```
 
 ---
@@ -246,9 +266,11 @@ Postgres completes WAL segment
 
 1. **Continuous archiving**: `postgresql.conf` sets `archive_mode = on` with `archive_command = wal-g wal-push %p`. Every time Postgres finishes a WAL segment (16MB by default, or every `archive_timeout = 60s`), it's compressed and uploaded to R2.
 
-2. **Base backups**: `wal-g backup-push PGDATA` runs on first boot (after initdb) and on destroy. A base backup is the starting point for recovery; WAL segments replay on top.
+2. **Base backups**: `wal-g backup-push PGDATA` runs on first boot (after initdb), on stop, and on destroy. A base backup is the starting point for recovery; WAL segments replay on top.
 
 3. **Restore**: On cold start, `wal-g backup-fetch PGDATA LATEST` downloads the latest base backup, then Postgres replays all WAL segments from R2 in recovery mode.
+
+> **WAL-G + R2 credential gotcha**: WAL-G uses Go SDK v1 which reads `AWS_ENDPOINT` (NOT `AWS_ENDPOINT_URL`). Using the wrong env var silently sends backup traffic to real AWS S3 instead of R2, causing hangs.
 
 4. **Storage layout in R2**:
    ```
@@ -263,8 +285,9 @@ Postgres completes WAL segment
 
 - [x] Base backup on first boot
 - [x] Continuous WAL archiving (every 60s or on segment switch)
-- [x] Base backup on destroy
+- [x] Base backup on destroy and stop
 - [x] Cold-start recovery from R2
+- [x] Restore verified (data survives container eviction)
 - [ ] WAL-G backup verification cron (periodic restore test)
 - [ ] Backup retention policy (delete old WALs)
 - [ ] Encryption at rest (R2 server-side encryption)
@@ -314,6 +337,13 @@ Execute SQL query with parameterized params.
 }
 ```
 
+### `POST /v1/databases/:id/stop`
+Evict the container with a final backup. Next query triggers restore from R2.
+
+```json
+{ "status": "stopped" }
+```
+
 ### `DELETE /v1/databases/:id`
 Destroy database. Runs WAL-G base backup, stops Postgres, deletes R2 data, soft-deletes D1 row.
 
@@ -332,10 +362,13 @@ A **Go CLI tool** (`podgres/sql-bridge/`) that runs inside the container:
 - Shell escaping SQL strings is error-prone and dangerous
 - Go binary uses pgx — proper Postgres wire protocol, type-safe, parameterized
 
-### How it's built
-- Multi-stage Docker build: `golang:1.23-alpine` → compiles static binary → copied to runtime image
-- Binary size: ~8MB (statically linked, no libc dependency)
-- Dependencies: `github.com/jackc/pgx/v5` (Postgres driver)
+### Multi-statement detection
+sql-bridge detects multi-statement SQL by checking for a `;` followed by non-whitespace content. Single statements use the extended query protocol (prepared statements with typed params). Multi-statement queries use the simple protocol (`conn.PgConn().Exec()`) which supports batch DDL/DML and transactions.
+
+### Build
+- Compiled with `CGO_ENABLED=0 go build` for a fully static binary
+- Built via Docker `golang:1.23` image (Go not needed locally)
+- Binary copied into container image at `/usr/local/bin/sql-bridge`
 
 ### Usage
 ```bash
@@ -421,13 +454,16 @@ Containers sleep when idle — pay only for active CPU + R2 storage.
 ## 12. Build Phases
 
 | Phase | What | Status |
-|---|---|---|
+|---|---|---|---|
 | 1 | Container: Postgres + PgBouncer + WAL-G | ✅ Done |
 | 2 | Provisioning pipeline (DO + Sandbox) | ✅ Done |
 | 3 | HTTP Query API (psql --csv) | ✅ Done |
 | 4 | sql-bridge (Go + pgx, production query engine) | ✅ Done |
 | 5 | R2 backup system (base backup + WAL archiving) | ✅ Done |
-| 6 | Workers SDK / client library | 🔜 Future |
-| 7 | Outerbase Studio embed | 🔜 Future |
-| 8 | ORM adapters (Drizzle pg-proxy, Prisma) | 🔜 Future |
-| 9 | Spectrum for direct psql (launch) | 🔜 On launch |
+| 6 | Multi-statement SQL + transaction support | ✅ Done |
+| 7 | Container eviction + auto-restore from R2 | ✅ Done |
+| 8 | AWS_ENDPOINT fix (WAL-G ignored R2 endpoint) | ✅ Done |
+| 9 | Workers SDK / client library | 🔜 Future |
+| 10 | Outerbase Studio embed | 🔜 Future |
+| 11 | ORM adapters (Drizzle pg-proxy, Prisma) | 🔜 Future |
+| 12 | Spectrum for direct psql (launch) | 🔜 On launch |
