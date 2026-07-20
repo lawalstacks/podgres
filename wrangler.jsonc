@@ -8,11 +8,39 @@
 	],
 	"containers": [
 		{
-			"name": "postgres",
-			"class_name": "PodgresSandbox",
+			"name": "postgres-free",
+			"class_name": "PodgresSandboxFree",
+			"image": "./Dockerfile",
+			"instance_type": "basic",
+			"max_instances": 200,
+		},
+		{
+			"name": "postgres-starter",
+			"class_name": "PodgresSandboxStarter",
 			"image": "./Dockerfile",
 			"instance_type": "standard-1",
-			"max_instances": 500,
+			"max_instances": 100,
+		},
+		{
+			"name": "postgres-pro",
+			"class_name": "PodgresSandboxPro",
+			"image": "./Dockerfile",
+			"instance_type": "standard-2",
+			"max_instances": 50,
+		},
+		{
+			"name": "postgres-business",
+			"class_name": "PodgresSandboxBusiness",
+			"image": "./Dockerfile",
+			"instance_type": "standard-3",
+			"max_instances": 5,
+		},
+		{
+			"name": "postgres-enterprise",
+			"class_name": "PodgresSandboxEnterprise",
+			"image": "./Dockerfile",
+			"instance_type": "standard-4",
+			"max_instances": 5,
 		},
 	],
 	"durable_objects": {
@@ -25,6 +53,26 @@
 				"name": "PODGRES_SANDBOX",
 				"class_name": "PodgresSandbox",
 			},
+			{
+				"name": "PODGRES_SANDBOX_FREE",
+				"class_name": "PodgresSandboxFree",
+			},
+			{
+				"name": "PODGRES_SANDBOX_STARTER",
+				"class_name": "PodgresSandboxStarter",
+			},
+			{
+				"name": "PODGRES_SANDBOX_PRO",
+				"class_name": "PodgresSandboxPro",
+			},
+			{
+				"name": "PODGRES_SANDBOX_BUSINESS",
+				"class_name": "PodgresSandboxBusiness",
+			},
+			{
+				"name": "PODGRES_SANDBOX_ENTERPRISE",
+				"class_name": "PodgresSandboxEnterprise",
+			},
 		],
 	},
 	"migrations": [
@@ -33,6 +81,16 @@
 			"new_sqlite_classes": [
 				"PodgresDO",
 				"PodgresSandbox"
+			],
+		},
+		{
+			"tag": "v2-tiers",
+			"new_sqlite_classes": [
+				"PodgresSandboxFree",
+				"PodgresSandboxStarter",
+				"PodgresSandboxPro",
+				"PodgresSandboxBusiness",
+				"PodgresSandboxEnterprise"
 			],
 		},
 	],

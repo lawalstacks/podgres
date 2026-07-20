@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { createDb, databases, desc, eq, ne } from '../../db';
 import type { Env } from '../types';
+import { getSandboxNamespace, getSandboxStub } from '../helpers';
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -52,19 +53,25 @@ app.get('/databases/:clientId', async (c) => {
 });
 
 app.get('/databases/:clientId/debug', async (c) => {
-	const clientId = c.req.param('clientId');
-	const sandboxId = c.env.PODGRES_SANDBOX.idFromName(clientId);
-	const sandboxStub = c.env.PODGRES_SANDBOX.get(sandboxId);
-	const response = await sandboxStub.fetch('http://do/status');
-	return response as any;
+	try {
+		const clientId = c.req.param('clientId');
+		const { stub } = await getSandboxStub(c.env, clientId);
+		const response = await stub.fetch('http://do/status');
+		return response as any;
+	} catch (err: any) {
+		return c.json({ error: err.message }, 404);
+	}
 });
 
 app.post('/databases/:clientId/stop', async (c) => {
-	const clientId = c.req.param('clientId');
-	const sandboxId = c.env.PODGRES_SANDBOX.idFromName(clientId);
-	const sandboxStub = c.env.PODGRES_SANDBOX.get(sandboxId);
-	const response = await sandboxStub.fetch('http://do/stop', { method: 'POST' });
-	return response as any;
+	try {
+		const clientId = c.req.param('clientId');
+		const { stub } = await getSandboxStub(c.env, clientId);
+		const response = await stub.fetch('http://do/stop', { method: 'POST' });
+		return response as any;
+	} catch (err: any) {
+		return c.json({ error: err.message }, 404);
+	}
 });
 
 app.delete('/databases/:clientId', async (c) => {
@@ -76,22 +83,25 @@ app.delete('/databases/:clientId', async (c) => {
 });
 
 app.post('/databases/:clientId/query', async (c) => {
-	const clientId = c.req.param('clientId');
-	const { sql, params } = await c.req.json();
-	if (!sql) return c.json({ error: 'sql is required' }, 400);
+	try {
+		const clientId = c.req.param('clientId');
+		const { sql, params } = await c.req.json();
+		if (!sql) return c.json({ error: 'sql is required' }, 400);
 
-	const db = createDb(c.env.DB);
-	const row = await db.select().from(databases).where(eq(databases.clientId, clientId)).limit(1);
-	if (row.length === 0) return c.json({ error: 'Not found' }, 404);
-	if (row[0].status !== 'active') return c.json({ error: `Database is ${row[0].status}` }, 400);
+		const db = createDb(c.env.DB);
+		const row = await db.select().from(databases).where(eq(databases.clientId, clientId)).limit(1);
+		if (row.length === 0) return c.json({ error: 'Not found' }, 404);
+		if (row[0].status !== 'active') return c.json({ error: `Database is ${row[0].status}` }, 400);
 
-	const sandboxId = c.env.PODGRES_SANDBOX.idFromName(clientId);
-	const sandboxStub = c.env.PODGRES_SANDBOX.get(sandboxId);
-	const response = await sandboxStub.fetch('http://do/query', {
-		method: 'POST',
-		body: JSON.stringify({ sql, params }),
-	});
-	return response as any;
+		const { stub } = await getSandboxStub(c.env, clientId);
+		const response = await stub.fetch('http://do/query', {
+			method: 'POST',
+			body: JSON.stringify({ sql, params }),
+		});
+		return response as any;
+	} catch (err: any) {
+		return c.json({ error: err.message }, 404);
+	}
 });
 
 export default app;

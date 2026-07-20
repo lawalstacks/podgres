@@ -439,10 +439,42 @@ export const databases = sqliteTable('databases', {
 
 ---
 
-## 11. Pricing
+## 11. Extensions
+
+All extensions verified working on `standard-1` (PostgreSQL 16.14, Ubuntu 22.04 jammy, PGDG apt repo):
+
+### Tier 1 — Core (included)
+| Extension | Type | Version | Verified |
+|-----------|------|---------|----------|
+| pg_stat_statements | `shared_preload_libraries` + `CREATE EXTENSION` | 1.10 | ✅ Query tracking, stats reset |
+| pg_cron | `shared_preload_libraries` + `CREATE EXTENSION` | 1.6 | ✅ `cron.job` table |
+| pgaudit | `shared_preload_libraries` + `CREATE EXTENSION` | 16.1 | ✅ Available |
+| pg_hint_plan | `shared_preload_libraries` + `CREATE EXTENSION` | — | ✅ Available |
+
+### Tier 2 — Optional (apt packages + `CREATE EXTENSION`)
+| Extension | Version | Verified | Use case |
+|-----------|---------|----------|----------|
+| pgvector | 0.8.5 | ✅ `ARRAY[1,2,3]::vector`, L2 distance | AI/vector search, RAG |
+| postgis | 3.6.4 | ✅ `ST_MakePoint`, `ST_AsText` | Geospatial, location queries |
+| pgrouting | — | ✅ `CREATE EXTENSION` | Routing, network analysis |
+| h3 | 4.2.3 | ✅ `h3_cell_to_boundary`, etc. | Uber H3 hex grid geospatial |
+| pg_partman | 5.4.3 | ✅ `CREATE EXTENSION` | Automatic table partitioning |
+| pg_repack | 1.5.3 | ✅ `CREATE EXTENSION` | Online table bloat removal |
+| hypopg | 1.4.3 | ✅ `hypopg_create_index` | Hypothetical indexes for EXPLAIN |
+| rum | 1.3 | ✅ `CREATE EXTENSION` | Full-text search index balancing |
+
+### Extension Architecture
+- **Preload extensions** (`shared_preload_libraries = 'pg_stat_statements,pg_cron,pgaudit,pg_hint_plan'`): Hook into Postgres process — must be loaded at startup via `shared_preload_libraries`. These are set in `generatePostgresConf()`.
+- **Standard extensions**: Just need `CREATE EXTENSION` in the target database. Added in both provision and restore paths.
+- `podgres` database and `template1` both get `pg_stat_statements` so new databases inherit it.
+- Other extensions created as needed per-database.
+
+---
+
+## 12. Pricing
 
 | Tier | Price | Queries | Extensions | PITR |
-|---|---|---|---|---|
+|---|---|---|---|---|---|
 | Free | $0 | 10k/day | All | 24h |
 | Pro | $15/mo | 100k/day | All | 7 days |
 | Scale | $49/mo | Unlimited | All | 30 days |
@@ -451,10 +483,10 @@ Containers sleep when idle — pay only for active CPU + R2 storage.
 
 ---
 
-## 12. Build Phases
+## 13. Build Phases
 
 | Phase | What | Status |
-|---|---|---|---|
+|---|---|---|---|---|
 | 1 | Container: Postgres + PgBouncer + WAL-G | ✅ Done |
 | 2 | Provisioning pipeline (DO + Sandbox) | ✅ Done |
 | 3 | HTTP Query API (psql --csv) | ✅ Done |
@@ -463,7 +495,9 @@ Containers sleep when idle — pay only for active CPU + R2 storage.
 | 6 | Multi-statement SQL + transaction support | ✅ Done |
 | 7 | Container eviction + auto-restore from R2 | ✅ Done |
 | 8 | AWS_ENDPOINT fix (WAL-G ignored R2 endpoint) | ✅ Done |
-| 9 | Workers SDK / client library | 🔜 Future |
-| 10 | Outerbase Studio embed | 🔜 Future |
-| 11 | ORM adapters (Drizzle pg-proxy, Prisma) | 🔜 Future |
-| 12 | Spectrum for direct psql (launch) | 🔜 On launch |
+| 9 | Tier 2 extensions (pgvector, postgis, pgrouting, h3, pg_cron, pg_partman, pg_repack, hypopg, pgaudit, pg_hint_plan, rum) | ✅ Done |
+| 10 | Tier system + auto-tuning (pgTune formulas from cgroup) | 🔜 Next |
+| 11 | Workers SDK / client library | 🔜 Future |
+| 12 | Outerbase Studio embed | 🔜 Future |
+| 13 | ORM adapters (Drizzle pg-proxy, Prisma) | 🔜 Future |
+| 14 | Spectrum for direct psql (launch) | 🔜 On launch |

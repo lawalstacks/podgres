@@ -1,11 +1,81 @@
 import { Sandbox } from '@cloudflare/sandbox';
 import type { DurableObjectState } from '@cloudflare/workers-types';
-import type { Env, Region } from '../types';
+import type { Env, Region, Tier } from '../types';
+import { TIERS } from '../types';
 
 const PGDATA = '/var/lib/postgresql/data';
 const PG_PORT = 5433;
 
-function generatePostgresConf(clientId: string): string {
+interface TunedConfig {
+	shared_buffers: string;
+	effective_cache_size: string;
+	work_mem: string;
+	maintenance_work_mem: string;
+	wal_buffers: string;
+	max_connections: number;
+	max_worker_processes: number;
+	max_parallel_workers: number;
+	max_parallel_workers_per_gather: number;
+	random_page_cost: string;
+	effective_io_concurrency: number;
+	wal_compression: string;
+	checkpoint_completion_target: string;
+	min_wal_size: string;
+	max_wal_size: string;
+}
+
+function calcConfig(cpuCount: number, totalMemMB: number, tier: string): TunedConfig {
+	const tierInfo = TIERS[tier as Tier] || TIERS.free;
+	const memForPostgres = totalMemMB * 0.8;
+	const shared_buffers = Math.round(memForPostgres * 0.25);
+	const effective_cache_size = Math.round(memForPostgres * 0.6);
+	const maxConnections = tierInfo.maxConnections;
+	const work_mem_bytes = Math.max(64, Math.round((memForPostgres - shared_buffers) / (maxConnections * 16)));
+	const maintenance_work_mem = Math.min(Math.round(memForPostgres * 0.05), 1024);
+	const wal_buffers = Math.min(Math.max(16, Math.round(shared_buffers / 32)), 64);
+	const cpuCountInt = Math.max(1, Math.round(cpuCount));
+
+	return {
+		shared_buffers: `${shared_buffers}MB`,
+		effective_cache_size: `${effective_cache_size}MB`,
+		work_mem: `${work_mem_bytes}MB`,
+		maintenance_work_mem: `${maintenance_work_mem}MB`,
+		wal_buffers: `${wal_buffers}MB`,
+		max_connections: maxConnections,
+		max_worker_processes: cpuCountInt * 2,
+		max_parallel_workers: cpuCountInt,
+		max_parallel_workers_per_gather: Math.max(1, Math.round(cpuCountInt / 2)),
+		random_page_cost: '1.1',
+		effective_io_concurrency: 200,
+		wal_compression: 'zstd',
+		checkpoint_completion_target: '0.9',
+		min_wal_size: '1GB',
+		max_wal_size: '4GB',
+	};
+}
+
+async function detectResources(execFn: (cmd: string) => Promise<{ stdout: string }>): Promise<{ totalMemMB: number; cpuCount: number }> {
+	let totalMemMB = 4096;
+	let cpuCount = 1;
+
+	const mem = await execFn('cat /sys/fs/cgroup/memory.max 2>/dev/null || echo 0').catch(() => ({ stdout: '0' }));
+	if (mem && mem.stdout) {
+		const val = parseInt(mem.stdout.trim());
+		if (val > 0) totalMemMB = val / (1024 * 1024);
+	}
+
+	const cpu = await execFn('cat /sys/fs/cgroup/cpu.max 2>/dev/null || echo "0 0"').catch(() => ({ stdout: '0 0' }));
+	if (cpu && cpu.stdout) {
+		const parts = cpu.stdout.trim().split(' ');
+		const quota = parseInt(parts[0]);
+		const period = parseInt(parts[1]);
+		if (quota > 0 && period > 0) cpuCount = quota / period;
+	}
+
+	return { totalMemMB, cpuCount };
+}
+
+function generatePostgresConf(clientId: string, cfg: TunedConfig): string {
 	return [
 		`data_directory = '${PGDATA}'`,
 		`port = ${PG_PORT}`,
@@ -16,11 +86,24 @@ function generatePostgresConf(clientId: string): string {
 		"restore_command = '/usr/local/bin/wal-g-wrapper.sh wal-fetch %f %p'",
 		'max_wal_senders = 10',
 		'wal_keep_size = 1024',
-		'shared_buffers = 256MB',
+		`shared_buffers = ${cfg.shared_buffers}`,
+		`effective_cache_size = ${cfg.effective_cache_size}`,
+		`work_mem = ${cfg.work_mem}`,
+		`maintenance_work_mem = ${cfg.maintenance_work_mem}`,
+		`wal_buffers = ${cfg.wal_buffers}`,
+		`max_connections = ${cfg.max_connections}`,
+		`max_worker_processes = ${cfg.max_worker_processes}`,
+		`max_parallel_workers = ${cfg.max_parallel_workers}`,
+		`max_parallel_workers_per_gather = ${cfg.max_parallel_workers_per_gather}`,
+		`random_page_cost = ${cfg.random_page_cost}`,
+		`effective_io_concurrency = ${cfg.effective_io_concurrency}`,
+		`wal_compression = ${cfg.wal_compression}`,
+		`checkpoint_completion_target = ${cfg.checkpoint_completion_target}`,
+		`min_wal_size = ${cfg.min_wal_size}`,
+		`max_wal_size = ${cfg.max_wal_size}`,
 		"listen_addresses = '0.0.0.0'",
 		"dynamic_shared_memory_type = 'mmap'",
 		"unix_socket_directories = '/tmp'",
-		'max_connections = 50',
 		'shared_preload_libraries = \'pg_stat_statements,pg_cron,pgaudit,pg_hint_plan\'',
 		'compute_query_id = auto',
 		"cron.database_name = 'podgres'",
@@ -30,8 +113,10 @@ function generatePostgresConf(clientId: string): string {
 	].join('\n');
 }
 
-export class PodgresSandbox extends Sandbox {
-	private doState: DurableObjectState;
+export class PodgresSandboxBase extends Sandbox {
+	protected doState: DurableObjectState;
+	protected tier: string = 'free';
+	protected tuneConfig!: TunedConfig;
 	sleepAfter = '30m';
 
 	constructor(state: DurableObjectState, env: Env) {
@@ -45,7 +130,7 @@ export class PodgresSandbox extends Sandbox {
 		try {
 			if (url.pathname === '/provision' && request.method === 'POST') {
 				const { clientId, region } = (await request.json()) as { clientId: string; region: Region };
-				await this.doState.storage.put('provision_config', { clientId, region });
+				await this.doState.storage.put('provision_config', { clientId, region, tier: this.tier });
 				this.doState.waitUntil(this.doProvision(clientId, region));
 				return Response.json({ status: 'provisioning' });
 			}
@@ -120,12 +205,16 @@ exec /usr/local/bin/wal-g "$@"
 		const env = this.env as Env;
 
 		try {
-			console.log(`[PodgresSandbox] Provisioning client=${clientId} region=${region}`);
+			console.log(`[PodgresSandbox] Provisioning client=${clientId} region=${region} tier=${this.tier}`);
 
-			// ── 1. WAL-G env + wrapper ──
+			const resources = await detectResources((cmd) => this.exec(cmd));
+			const tierInfo = TIERS[this.tier as Tier] || TIERS.free;
+			this.tuneConfig = calcConfig(resources.cpuCount, tierInfo.ramMB, this.tier);
+			await this.doState.storage.put('tune_config', this.tuneConfig);
+			console.log(`[PodgresSandbox] Auto-tuned: ${JSON.stringify({ cpu: resources.cpuCount, memMB: tierInfo.ramMB, ...this.tuneConfig })}`);
+
 			await this.setupWalGEnv(clientId);
 
-			// ── 2. Check R2 for backup, then initdb or restore ──
 			const backupList = await env.ARCHIVE.list({ prefix: `clients/${clientId}/basebackups_005/`, limit: 1 });
 			const hasBackup = backupList.objects.length > 0;
 			console.log(`[PodgresSandbox] client=${clientId} hasBackup=${hasBackup}`);
@@ -133,16 +222,15 @@ exec /usr/local/bin/wal-g "$@"
 			if (hasBackup) {
 				await this.exec(`su - postgres -c "mkdir -p ${PGDATA}"`);
 				await this.exec(`. /etc/wal-g.env && wal-g backup-fetch ${PGDATA} LATEST`);
-				await this.writeFile(`${PGDATA}/postgresql.conf`, generatePostgresConf(clientId));
+				await this.writeFile(`${PGDATA}/postgresql.conf`, generatePostgresConf(clientId, this.tuneConfig));
 				await this.exec(`chown -R postgres:postgres ${PGDATA}`);
 				await this.exec(`touch ${PGDATA}/recovery.signal`);
 			} else {
 				await this.exec(`su - postgres -c "initdb -D ${PGDATA}"`);
-				await this.writeFile(`${PGDATA}/postgresql.conf`, generatePostgresConf(clientId));
+				await this.writeFile(`${PGDATA}/postgresql.conf`, generatePostgresConf(clientId, this.tuneConfig));
 				await this.exec(`chown postgres:postgres ${PGDATA}/postgresql.conf`);
 			}
 
-			// ── 3. Start Postgres ──
 			const pgStart = await this.exec(`su - postgres -c "pg_ctl -D ${PGDATA} -l /tmp/pg.log -o '-p ${PG_PORT} -k /tmp' start"`);
 			if (pgStart.exitCode !== 0) {
 				const pgLog = await this.exec('cat /tmp/pg.log');
@@ -177,7 +265,6 @@ exec /usr/local/bin/wal-g "$@"
 				}
 			}
 
-			// ── 4. Start PgBouncer ──
 			const bd = await this.exec('pgbouncer -d /etc/pgbouncer/pgbouncer.ini 2>/tmp/bouncer.log; echo EXIT=$?');
 			console.log(`[PodgresSandbox] pgbouncer exit=${bd.exitCode} stdout=${bd.stdout} stderr=${bd.stderr}`);
 			if (bd.exitCode !== 0) {
@@ -195,6 +282,7 @@ exec /usr/local/bin/wal-g "$@"
 			const result: Record<string, any> = {
 				clientId,
 				region,
+				tier: this.tier,
 				status: 'active',
 				user,
 				type: 'http-query',
@@ -203,7 +291,7 @@ exec /usr/local/bin/wal-g "$@"
 			if (backupError) result.backupWarning = backupError;
 
 			await this.doState.storage.put('provision_result', result);
-			console.log(`[PodgresSandbox] Provisioned ${clientId}`);
+			console.log(`[PodgresSandbox] Provisioned ${clientId} (tier=${this.tier})`);
 		} catch (err: any) {
 			console.error(`[PodgresSandbox] Provisioning failed for ${clientId}:`, err.message);
 			await this.doState.storage.put('provision_result', { status: 'failed', error: err.message });
@@ -218,10 +306,13 @@ exec /usr/local/bin/wal-g "$@"
 		const hasBackup = (await this.doState.storage.get<boolean>('has_backup')) ?? false;
 		if (!hasBackup) throw new Error('No backup available for restore');
 
+		const storedTuneConfig = await this.doState.storage.get<TunedConfig>('tune_config');
+		const tuneCfg = storedTuneConfig || calcConfig(1, 4096, this.tier);
+
 		await this.setupWalGEnv(clientId);
 		await this.exec(`su - postgres -c "mkdir -p ${PGDATA}"`);
 		await this.exec(`. /etc/wal-g.env && wal-g backup-fetch ${PGDATA} LATEST`);
-		await this.writeFile(`${PGDATA}/postgresql.conf`, generatePostgresConf(clientId));
+		await this.writeFile(`${PGDATA}/postgresql.conf`, generatePostgresConf(clientId, tuneCfg));
 		await this.exec(`chown -R postgres:postgres ${PGDATA}`);
 		await this.exec(`touch ${PGDATA}/recovery.signal`);
 
@@ -243,7 +334,7 @@ exec /usr/local/bin/wal-g "$@"
 			console.error(`[PodgresSandbox] pgbouncer restore failed: ${bLog.stdout || bd.stderr}`);
 		}
 
-		console.log(`[PodgresSandbox] Postgres restored from backup`);
+		console.log(`[PodgresSandbox] Postgres restored from backup (tier=${this.tier})`);
 	}
 
 	private async handleQuery(request: Request): Promise<Response> {
@@ -289,4 +380,30 @@ exec /usr/local/bin/wal-g "$@"
 		await this.destroy();
 		return Response.json({ status: 'destroyed' });
 	}
+}
+
+// Tier stubs — each maps to a different container instance_type + DO namespace
+export class PodgresSandboxFree extends PodgresSandboxBase {
+	protected tier = 'free';
+	sleepAfter = '5m';
+}
+
+export class PodgresSandboxStarter extends PodgresSandboxBase {
+	protected tier = 'starter';
+	sleepAfter = '30m';
+}
+
+export class PodgresSandboxPro extends PodgresSandboxBase {
+	protected tier = 'pro';
+	sleepAfter = '2h';
+}
+
+export class PodgresSandboxBusiness extends PodgresSandboxBase {
+	protected tier = 'business';
+	sleepAfter = '24h';
+}
+
+export class PodgresSandboxEnterprise extends PodgresSandboxBase {
+	protected tier = 'enterprise';
+	sleepAfter = 'never';
 }
