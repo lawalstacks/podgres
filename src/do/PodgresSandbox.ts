@@ -6,6 +6,13 @@ import { TIERS } from '../types';
 const PGDATA = '/var/lib/postgresql/data';
 const PG_PORT = 5433;
 
+interface ApiKeyEntry {
+	keyId: string;
+	keyHash: string;
+	name: string;
+	createdAt: number;
+}
+
 interface TunedConfig {
 	shared_buffers: string;
 	effective_cache_size: string;
@@ -22,6 +29,11 @@ interface TunedConfig {
 	checkpoint_completion_target: string;
 	min_wal_size: string;
 	max_wal_size: string;
+}
+
+async function sha256Hex(input: string): Promise<string> {
+	const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
+	return Array.from(new Uint8Array(hash)).map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 function calcConfig(cpuCount: number, totalMemMB: number, tier: string): TunedConfig {
@@ -157,7 +169,22 @@ export class PodgresSandboxBase extends Sandbox {
 			}
 
 			if (url.pathname === '/query' && request.method === 'POST') {
+				const authErr = await this.validateRequestKey(request);
+				if (authErr) return authErr;
 				return await this.handleQuery(request);
+			}
+
+			if (url.pathname === '/api-keys' && request.method === 'POST') {
+				return await this.handleCreateApiKey(request);
+			}
+
+			if (url.pathname === '/api-keys' && request.method === 'GET') {
+				return await this.handleListApiKeys();
+			}
+
+			if (url.pathname.startsWith('/api-keys/') && request.method === 'DELETE') {
+				const keyId = url.pathname.replace('/api-keys/', '');
+				return await this.handleDeleteApiKey(request, keyId);
 			}
 
 			if (url.pathname === '/health') {
@@ -279,14 +306,25 @@ exec /usr/local/bin/wal-g "$@"
 
 			const user = 'podgres';
 
+			const bytes = new Uint8Array(32);
+			crypto.getRandomValues(bytes);
+			const base64 = btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+			const initialKey = `pod_v1_${base64}`;
+			const initialKeyHash = await sha256Hex(initialKey);
+			const initialKeyId = `k_${initialKeyHash.slice(0, 8)}`;
+			const storedKeys: Record<string, ApiKeyEntry> = {};
+			storedKeys[initialKeyId] = { keyId: initialKeyId, keyHash: initialKeyHash, name: 'default', createdAt: Date.now() };
+			await this.doState.storage.put('api_keys', storedKeys);
+
 			const result: Record<string, any> = {
 				clientId,
 				region,
 				tier: this.tier,
 				status: 'active',
+				apiKey: initialKey,
 				user,
 				type: 'http-query',
-				note: 'Direct psql access requires cloudflared or Spectrum. Use POST /query for SQL.',
+				note: 'Save this API key — it will not be shown again.',
 			};
 			if (backupError) result.backupWarning = backupError;
 
@@ -335,6 +373,60 @@ exec /usr/local/bin/wal-g "$@"
 		}
 
 		console.log(`[PodgresSandbox] Postgres restored from backup (tier=${this.tier})`);
+	}
+
+	private async validateRequestKey(request: Request): Promise<Response | null> {
+		const storedKeys = await this.doState.storage.get<Record<string, ApiKeyEntry>>('api_keys');
+		if (!storedKeys || Object.keys(storedKeys).length === 0) return null;
+
+		const auth = request.headers.get('Authorization') || '';
+		const key = auth.replace(/^Bearer\s+/i, '').trim();
+		if (!key) return Response.json({ error: 'Authorization header required (Bearer pod_v1_...)' }, { status: 401 });
+
+		const keyHash = await sha256Hex(key);
+		const valid = Object.values(storedKeys).some((e) => e.keyHash === keyHash);
+		if (!valid) return Response.json({ error: 'Invalid API key' }, { status: 401 });
+
+		return null;
+	}
+
+	private async handleCreateApiKey(request: Request): Promise<Response> {
+		const existingKeys = await this.doState.storage.get<Record<string, ApiKeyEntry>>('api_keys') || {};
+		if (Object.keys(existingKeys).length > 0) {
+			const authErr = await this.validateRequestKey(request);
+			if (authErr) return authErr;
+		}
+		const { name } = (await request.json()) as { name?: string };
+		const bytes = new Uint8Array(32);
+		crypto.getRandomValues(bytes);
+		const base64 = btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+		const key = `pod_v1_${base64}`;
+		const keyHash = await sha256Hex(key);
+		const keyId = `k_${keyHash.slice(0, 8)}`;
+
+		existingKeys[keyId] = { keyId, keyHash, name: name || 'default', createdAt: Date.now() };
+		await this.doState.storage.put('api_keys', existingKeys);
+
+		return Response.json({ key, keyId, name: name || 'default', createdAt: Date.now() });
+	}
+
+	private async handleListApiKeys(): Promise<Response> {
+		const storedKeys = (await this.doState.storage.get<Record<string, ApiKeyEntry>>('api_keys')) || {};
+		const list = Object.values(storedKeys).map((e) => ({ keyId: e.keyId, name: e.name, createdAt: e.createdAt }));
+		return Response.json(list);
+	}
+
+	private async handleDeleteApiKey(request: Request, keyId: string): Promise<Response> {
+		const storedKeys = (await this.doState.storage.get<Record<string, ApiKeyEntry>>('api_keys')) || {};
+		if (Object.keys(storedKeys).length > 0) {
+			const authErr = await this.validateRequestKey(request);
+			if (authErr) return authErr;
+		}
+		if (!storedKeys[keyId]) return Response.json({ error: 'Key not found' }, { status: 404 });
+		if (Object.keys(storedKeys).length <= 1) return Response.json({ error: 'Cannot delete last key' }, { status: 400 });
+		delete storedKeys[keyId];
+		await this.doState.storage.put('api_keys', storedKeys);
+		return Response.json({ status: 'deleted', keyId });
 	}
 
 	private async handleQuery(request: Request): Promise<Response> {

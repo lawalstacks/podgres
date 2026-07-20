@@ -94,10 +94,62 @@ app.post('/databases/:clientId/query', async (c) => {
 		if (row[0].status !== 'active') return c.json({ error: `Database is ${row[0].status}` }, 400);
 
 		const { stub } = await getSandboxStub(c.env, clientId);
+		const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+		const auth = c.req.header('Authorization');
+		if (auth) headers['Authorization'] = auth;
 		const response = await stub.fetch('http://do/query', {
 			method: 'POST',
+			headers,
 			body: JSON.stringify({ sql, params }),
 		});
+		return response as any;
+	} catch (err: any) {
+		return c.json({ error: err.message }, 404);
+	}
+});
+
+app.post('/databases/:clientId/api-keys', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const { name } = await c.req.json();
+		const { stub } = await getSandboxStub(c.env, clientId);
+		const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+		const auth = c.req.header('Authorization');
+		if (auth) headers['Authorization'] = auth;
+		const response = await stub.fetch('http://do/api-keys', {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ name: name || 'default' }),
+		});
+		return response as any;
+	} catch (err: any) {
+		return c.json({ error: err.message }, 404);
+	}
+});
+
+app.get('/databases/:clientId/api-keys', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const { stub } = await getSandboxStub(c.env, clientId);
+		const headers: Record<string, string> = {};
+		const auth = c.req.header('Authorization');
+		if (auth) headers['Authorization'] = auth;
+		const response = await stub.fetch('http://do/api-keys', { headers });
+		return response as any;
+	} catch (err: any) {
+		return c.json({ error: err.message }, 404);
+	}
+});
+
+app.delete('/databases/:clientId/api-keys/:keyId', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const keyId = c.req.param('keyId');
+		const { stub } = await getSandboxStub(c.env, clientId);
+		const headers: Record<string, string> = {};
+		const auth = c.req.header('Authorization');
+		if (auth) headers['Authorization'] = auth;
+		const response = await stub.fetch(`http://do/api-keys/${keyId}`, { method: 'DELETE', headers });
 		return response as any;
 	} catch (err: any) {
 		return c.json({ error: err.message }, 404);
