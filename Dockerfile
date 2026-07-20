@@ -15,6 +15,17 @@ RUN apt-get update && apt-get install -y curl gnupg lsb-release login \
     postgresql-contrib-16 \
     postgresql-client-16 \
     pgbouncer \
+    postgresql-16-pgvector \
+    postgresql-16-postgis-3 \
+    postgresql-16-pgrouting \
+    postgresql-16-cron \
+    postgresql-16-partman \
+    postgresql-16-repack \
+    postgresql-16-hypopg \
+    postgresql-16-pg-hint-plan \
+    postgresql-16-pgaudit \
+    postgresql-16-h3 \
+    postgresql-16-rum \
     && rm -rf /var/lib/apt/lists/* \
     && ln -s /usr/lib/postgresql/16/bin/* /usr/local/bin/
 
