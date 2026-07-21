@@ -34,9 +34,9 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
 ));
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
-// node_modules/postgres-array/index.js
+// node_modules/pg/node_modules/postgres-array/index.js
 var require_postgres_array = __commonJS({
-  "node_modules/postgres-array/index.js"(exports2) {
+  "node_modules/pg/node_modules/postgres-array/index.js"(exports2) {
     "use strict";
     exports2.parse = function(source, transform) {
       return new ArrayParser(source, transform).parse();
@@ -131,9 +131,9 @@ var require_postgres_array = __commonJS({
   }
 });
 
-// node_modules/pg-types/lib/arrayParser.js
+// node_modules/pg/node_modules/pg-types/lib/arrayParser.js
 var require_arrayParser = __commonJS({
-  "node_modules/pg-types/lib/arrayParser.js"(exports2, module2) {
+  "node_modules/pg/node_modules/pg-types/lib/arrayParser.js"(exports2, module2) {
     var array = require_postgres_array();
     module2.exports = {
       create: /* @__PURE__ */ __name(function(source, transform) {
@@ -147,9 +147,9 @@ var require_arrayParser = __commonJS({
   }
 });
 
-// node_modules/postgres-date/index.js
+// node_modules/pg/node_modules/postgres-date/index.js
 var require_postgres_date = __commonJS({
-  "node_modules/postgres-date/index.js"(exports2, module2) {
+  "node_modules/pg/node_modules/postgres-date/index.js"(exports2, module2) {
     "use strict";
     var DATE_TIME = /(\d{1,})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})(\.\d{1,})?.*?( BC)?$/;
     var DATE = /^(\d{1,})-(\d{2})-(\d{2})( BC)?$/;
@@ -258,9 +258,9 @@ var require_mutable = __commonJS({
   }
 });
 
-// node_modules/postgres-interval/index.js
+// node_modules/pg/node_modules/postgres-interval/index.js
 var require_postgres_interval = __commonJS({
-  "node_modules/postgres-interval/index.js"(exports2, module2) {
+  "node_modules/pg/node_modules/postgres-interval/index.js"(exports2, module2) {
     "use strict";
     var extend = require_mutable();
     module2.exports = PostgresInterval;
@@ -353,9 +353,9 @@ var require_postgres_interval = __commonJS({
   }
 });
 
-// node_modules/postgres-bytea/index.js
+// node_modules/pg/node_modules/postgres-bytea/index.js
 var require_postgres_bytea = __commonJS({
-  "node_modules/postgres-bytea/index.js"(exports2, module2) {
+  "node_modules/pg/node_modules/postgres-bytea/index.js"(exports2, module2) {
     "use strict";
     var bufferFrom = Buffer.from || Buffer;
     module2.exports = /* @__PURE__ */ __name(function parseBytea(input) {
@@ -389,9 +389,9 @@ var require_postgres_bytea = __commonJS({
   }
 });
 
-// node_modules/pg-types/lib/textParsers.js
+// node_modules/pg/node_modules/pg-types/lib/textParsers.js
 var require_textParsers = __commonJS({
-  "node_modules/pg-types/lib/textParsers.js"(exports2, module2) {
+  "node_modules/pg/node_modules/pg-types/lib/textParsers.js"(exports2, module2) {
     var array = require_postgres_array();
     var arrayParser = require_arrayParser();
     var parseDate = require_postgres_date();
@@ -676,9 +676,9 @@ var require_pg_int8 = __commonJS({
   }
 });
 
-// node_modules/pg-types/lib/binaryParsers.js
+// node_modules/pg/node_modules/pg-types/lib/binaryParsers.js
 var require_binaryParsers = __commonJS({
-  "node_modules/pg-types/lib/binaryParsers.js"(exports2, module2) {
+  "node_modules/pg/node_modules/pg-types/lib/binaryParsers.js"(exports2, module2) {
     var parseInt64 = require_pg_int8();
     var parseBits = /* @__PURE__ */ __name(function(data, bits, offset, invert, callback) {
       offset = offset || 0;
@@ -876,9 +876,9 @@ var require_binaryParsers = __commonJS({
   }
 });
 
-// node_modules/pg-types/lib/builtins.js
+// node_modules/pg/node_modules/pg-types/lib/builtins.js
 var require_builtins = __commonJS({
-  "node_modules/pg-types/lib/builtins.js"(exports2, module2) {
+  "node_modules/pg/node_modules/pg-types/lib/builtins.js"(exports2, module2) {
     module2.exports = {
       BOOL: 16,
       BYTEA: 17,
@@ -944,9 +944,9 @@ var require_builtins = __commonJS({
   }
 });
 
-// node_modules/pg-types/index.js
+// node_modules/pg/node_modules/pg-types/index.js
 var require_pg_types = __commonJS({
-  "node_modules/pg-types/index.js"(exports2) {
+  "node_modules/pg/node_modules/pg-types/index.js"(exports2) {
     var textParsers = require_textParsers();
     var binaryParsers = require_binaryParsers();
     var arrayParser = require_arrayParser();
@@ -5458,6 +5458,1667 @@ var require_lib2 = __commonJS({
   }
 });
 
+// node_modules/postgres-array/index.js
+var require_postgres_array2 = __commonJS({
+  "node_modules/postgres-array/index.js"(exports2) {
+    "use strict";
+    var BACKSLASH = "\\";
+    var DQUOT = '"';
+    var LBRACE = "{";
+    var RBRACE = "}";
+    var LBRACKET = "[";
+    var EQUALS = "=";
+    var COMMA = ",";
+    var NULL_STRING = "NULL";
+    function makeParseArrayWithTransform(transform) {
+      const haveTransform = transform != null;
+      return /* @__PURE__ */ __name(function parseArray2(str) {
+        const rbraceIndex = str.length - 1;
+        if (rbraceIndex === 1) {
+          return [];
+        }
+        if (str[rbraceIndex] !== RBRACE) {
+          throw new Error("Invalid array text - must end with }");
+        }
+        let position = 0;
+        if (str[position] === LBRACKET) {
+          position = str.indexOf(EQUALS) + 1;
+        }
+        if (str[position++] !== LBRACE) {
+          throw new Error("Invalid array text - must start with {");
+        }
+        const output = [];
+        let current = output;
+        const stack = [];
+        let currentStringStart = position;
+        let currentString = "";
+        let expectValue = true;
+        for (; position < rbraceIndex; ++position) {
+          let char = str[position];
+          if (char === DQUOT) {
+            currentStringStart = ++position;
+            let dquot = str.indexOf(DQUOT, currentStringStart);
+            let backSlash = str.indexOf(BACKSLASH, currentStringStart);
+            while (backSlash !== -1 && backSlash < dquot) {
+              position = backSlash;
+              const part2 = str.slice(currentStringStart, position);
+              currentString += part2;
+              currentStringStart = ++position;
+              if (dquot === position++) {
+                dquot = str.indexOf(DQUOT, position);
+              }
+              backSlash = str.indexOf(BACKSLASH, position);
+            }
+            position = dquot;
+            const part = str.slice(currentStringStart, position);
+            currentString += part;
+            current.push(haveTransform ? transform(currentString) : currentString);
+            currentString = "";
+            expectValue = false;
+          } else if (char === LBRACE) {
+            const newArray = [];
+            current.push(newArray);
+            stack.push(current);
+            current = newArray;
+            currentStringStart = position + 1;
+            expectValue = true;
+          } else if (char === COMMA) {
+            expectValue = true;
+          } else if (char === RBRACE) {
+            expectValue = false;
+            const arr = stack.pop();
+            if (arr === void 0) {
+              throw new Error("Invalid array text - too many '}'");
+            }
+            current = arr;
+          } else if (expectValue) {
+            currentStringStart = position;
+            while ((char = str[position]) !== COMMA && char !== RBRACE && position < rbraceIndex) {
+              ++position;
+            }
+            const part = str.slice(currentStringStart, position--);
+            current.push(
+              part === NULL_STRING ? null : haveTransform ? transform(part) : part
+            );
+            expectValue = false;
+          } else {
+            throw new Error("Was expecting delimeter");
+          }
+        }
+        return output;
+      }, "parseArray");
+    }
+    __name(makeParseArrayWithTransform, "makeParseArrayWithTransform");
+    var parseArray = makeParseArrayWithTransform();
+    exports2.parse = (source, transform) => transform != null ? makeParseArrayWithTransform(transform)(source) : parseArray(source);
+  }
+});
+
+// node_modules/postgres-date/index.js
+var require_postgres_date2 = __commonJS({
+  "node_modules/postgres-date/index.js"(exports2, module2) {
+    "use strict";
+    var CHAR_CODE_0 = "0".charCodeAt(0);
+    var CHAR_CODE_9 = "9".charCodeAt(0);
+    var CHAR_CODE_DASH = "-".charCodeAt(0);
+    var CHAR_CODE_COLON = ":".charCodeAt(0);
+    var CHAR_CODE_SPACE = " ".charCodeAt(0);
+    var CHAR_CODE_DOT = ".".charCodeAt(0);
+    var CHAR_CODE_Z = "Z".charCodeAt(0);
+    var CHAR_CODE_MINUS = "-".charCodeAt(0);
+    var CHAR_CODE_PLUS = "+".charCodeAt(0);
+    var _PGDateParser = class _PGDateParser {
+      constructor(dateString) {
+        this.dateString = dateString;
+        this.pos = 0;
+        this.stringLen = dateString.length;
+      }
+      isDigit(c) {
+        return c >= CHAR_CODE_0 && c <= CHAR_CODE_9;
+      }
+      /** read numbers and parse positive integer regex: \d+ */
+      readInteger() {
+        let val = 0;
+        const start = this.pos;
+        while (this.pos < this.stringLen) {
+          const chr = this.dateString.charCodeAt(this.pos);
+          if (this.isDigit(chr)) {
+            val = val * 10;
+            this.pos += 1;
+            val += chr - CHAR_CODE_0;
+          } else {
+            break;
+          }
+        }
+        if (start === this.pos) {
+          return null;
+        }
+        return val;
+      }
+      /** read exactly 2 numbers and parse positive integer. regex: \d{2} */
+      readInteger2() {
+        const chr1 = this.dateString.charCodeAt(this.pos);
+        const chr2 = this.dateString.charCodeAt(this.pos + 1);
+        if (this.isDigit(chr1) && this.isDigit(chr2)) {
+          this.pos += 2;
+          return (chr1 - CHAR_CODE_0) * 10 + (chr2 - CHAR_CODE_0);
+        }
+        return -1;
+      }
+      skipChar(char) {
+        if (this.pos === this.stringLen) {
+          return false;
+        }
+        if (this.dateString.charCodeAt(this.pos) === char) {
+          this.pos += 1;
+          return true;
+        }
+        return false;
+      }
+      readBC() {
+        if (this.pos === this.stringLen) {
+          return false;
+        }
+        if (this.dateString.slice(this.pos, this.pos + 3) === " BC") {
+          this.pos += 3;
+          return true;
+        }
+        return false;
+      }
+      checkEnd() {
+        return this.pos === this.stringLen;
+      }
+      getUTC() {
+        return this.skipChar(CHAR_CODE_Z);
+      }
+      readSign() {
+        if (this.pos >= this.stringLen) {
+          return null;
+        }
+        const char = this.dateString.charCodeAt(this.pos);
+        if (char === CHAR_CODE_PLUS) {
+          this.pos += 1;
+          return 1;
+        }
+        if (char === CHAR_CODE_MINUS) {
+          this.pos += 1;
+          return -1;
+        }
+        return null;
+      }
+      getTZOffset() {
+        if (this.pos === this.stringLen - 3 && this.dateString.slice(this.pos, this.pos + 3) === "+00") {
+          this.pos += 3;
+          return 0;
+        }
+        if (this.stringLen === this.pos) {
+          return void 0;
+        }
+        const sign = this.readSign();
+        if (sign === null) {
+          if (this.getUTC()) {
+            return 0;
+          }
+          return void 0;
+        }
+        const hours = this.readInteger2();
+        if (hours === null) {
+          return null;
+        }
+        let offset = hours * 3600;
+        if (!this.skipChar(CHAR_CODE_COLON)) {
+          return offset * sign * 1e3;
+        }
+        const minutes = this.readInteger2();
+        if (minutes === null) {
+          return null;
+        }
+        offset += minutes * 60;
+        if (!this.skipChar(CHAR_CODE_COLON)) {
+          return offset * sign * 1e3;
+        }
+        const seconds = this.readInteger2();
+        if (seconds == null) {
+          return null;
+        }
+        return (offset + seconds) * sign * 1e3;
+      }
+      /* read milliseconds out of time fraction, returns 0 if missing, null if format invalid */
+      readMilliseconds() {
+        if (this.skipChar(CHAR_CODE_DOT)) {
+          let i = 2;
+          let val = 0;
+          const start = this.pos;
+          while (this.pos < this.stringLen) {
+            const chr = this.dateString.charCodeAt(this.pos);
+            if (this.isDigit(chr)) {
+              this.pos += 1;
+              if (i >= 0) {
+                val += (chr - CHAR_CODE_0) * 10 ** i;
+              }
+              i -= 1;
+            } else {
+              break;
+            }
+          }
+          if (start === this.pos) {
+            return null;
+          }
+          return val;
+        }
+        return 0;
+      }
+      readDate() {
+        const year = this.readInteger();
+        if (!this.skipChar(CHAR_CODE_DASH)) {
+          return null;
+        }
+        let month = this.readInteger2();
+        if (!this.skipChar(CHAR_CODE_DASH)) {
+          return null;
+        }
+        const day = this.readInteger2();
+        if (year === null || month === null || day === null) {
+          return null;
+        }
+        month = month - 1;
+        return { year, month, day };
+      }
+      readTime() {
+        if (this.stringLen - this.pos < 9 || !this.skipChar(CHAR_CODE_SPACE)) {
+          return { hours: 0, minutes: 0, seconds: 0, milliseconds: 0 };
+        }
+        const hours = this.readInteger2();
+        if (hours === null || !this.skipChar(CHAR_CODE_COLON)) {
+          return null;
+        }
+        const minutes = this.readInteger2();
+        if (minutes === null || !this.skipChar(CHAR_CODE_COLON)) {
+          return null;
+        }
+        const seconds = this.readInteger2();
+        if (seconds === null) {
+          return null;
+        }
+        const milliseconds = this.readMilliseconds();
+        if (milliseconds === null) {
+          return null;
+        }
+        return { hours, minutes, seconds, milliseconds };
+      }
+      getJSDate() {
+        const date = this.readDate();
+        if (date === null) {
+          return null;
+        }
+        const time = this.readTime();
+        if (time === null) {
+          return null;
+        }
+        const tzOffset = this.getTZOffset();
+        if (tzOffset === null) {
+          return null;
+        }
+        const isBC = this.readBC();
+        if (isBC) {
+          date.year = -(date.year - 1);
+        }
+        if (!this.checkEnd()) {
+          return null;
+        }
+        let jsDate;
+        if (tzOffset !== void 0) {
+          jsDate = new Date(
+            Date.UTC(date.year, date.month, date.day, time.hours, time.minutes, time.seconds, time.milliseconds)
+          );
+          if (date.year <= 99 && date.year >= -99) {
+            jsDate.setUTCFullYear(date.year);
+          }
+          if (tzOffset !== 0) {
+            jsDate.setTime(jsDate.getTime() - tzOffset);
+          }
+        } else {
+          jsDate = new Date(date.year, date.month, date.day, time.hours, time.minutes, time.seconds, time.milliseconds);
+          if (date.year <= 99 && date.year >= -99) {
+            jsDate.setFullYear(date.year);
+          }
+        }
+        return jsDate;
+      }
+      static parse(dateString) {
+        return new _PGDateParser(dateString).getJSDate();
+      }
+    };
+    __name(_PGDateParser, "PGDateParser");
+    var PGDateParser = _PGDateParser;
+    module2.exports = /* @__PURE__ */ __name(function parseDate(isoDate) {
+      if (isoDate === null || isoDate === void 0) {
+        return null;
+      }
+      const date = PGDateParser.parse(isoDate);
+      if (date === null) {
+        if (isoDate === "infinity") {
+          return Infinity;
+        }
+        if (isoDate === "-infinity") {
+          return -Infinity;
+        }
+      }
+      return date;
+    }, "parseDate");
+  }
+});
+
+// node_modules/postgres-interval/index.js
+var require_postgres_interval2 = __commonJS({
+  "node_modules/postgres-interval/index.js"(exports2, module2) {
+    "use strict";
+    module2.exports = PostgresInterval;
+    function PostgresInterval(raw) {
+      if (!(this instanceof PostgresInterval)) {
+        return new PostgresInterval(raw);
+      }
+      Object.assign(this, parse(raw));
+    }
+    __name(PostgresInterval, "PostgresInterval");
+    var properties = ["seconds", "minutes", "hours", "days", "months", "years"];
+    PostgresInterval.prototype.toPostgres = function() {
+      const filtered = properties.filter((key) => Object.prototype.hasOwnProperty.call(this, key) && this[key] !== 0);
+      if (this.milliseconds && filtered.indexOf("seconds") < 0) {
+        filtered.push("seconds");
+      }
+      if (filtered.length === 0) return "0";
+      return filtered.map(function(property) {
+        let value = this[property] || 0;
+        if (property === "seconds" && this.milliseconds) {
+          value = (value + this.milliseconds / 1e3).toFixed(6).replace(/\.?0+$/, "");
+        }
+        return value + " " + property;
+      }, this).join(" ");
+    };
+    var propertiesISOEquivalent = {
+      years: "Y",
+      months: "M",
+      days: "D",
+      hours: "H",
+      minutes: "M",
+      seconds: "S"
+    };
+    var dateProperties = ["years", "months", "days"];
+    var timeProperties = ["hours", "minutes", "seconds"];
+    PostgresInterval.prototype.toISOString = PostgresInterval.prototype.toISO = function() {
+      return toISOString.call(this, { short: false });
+    };
+    PostgresInterval.prototype.toISOStringShort = function() {
+      return toISOString.call(this, { short: true });
+    };
+    function toISOString({ short = false }) {
+      const datePart = dateProperties.map(buildProperty, this).join("");
+      const timePart = timeProperties.map(buildProperty, this).join("");
+      if (!timePart.length && !datePart.length) return "PT0S";
+      if (!timePart.length) return `P${datePart}`;
+      return `P${datePart}T${timePart}`;
+      function buildProperty(property) {
+        let value = this[property] || 0;
+        if (property === "seconds" && this.milliseconds) {
+          value = (value + this.milliseconds / 1e3).toFixed(6).replace(/0+$/, "");
+        }
+        if (short && !value) return "";
+        return value + propertiesISOEquivalent[property];
+      }
+      __name(buildProperty, "buildProperty");
+    }
+    __name(toISOString, "toISOString");
+    var NUMBER = "([+-]?\\d+)";
+    var YEAR = `${NUMBER}\\s+years?`;
+    var MONTH = `${NUMBER}\\s+mons?`;
+    var DAY = `${NUMBER}\\s+days?`;
+    var TIME = "([+-])?(\\d+):(\\d\\d):(\\d\\d(?:\\.\\d{1,6})?)";
+    var INTERVAL = new RegExp(
+      "^\\s*" + // All parts of an interval are optional
+      [YEAR, MONTH, DAY, TIME].map((str) => "(?:" + str + ")?").join("\\s*") + "\\s*$"
+    );
+    var ZERO_INTERVAL = Object.freeze({
+      years: 0,
+      months: 0,
+      days: 0,
+      hours: 0,
+      minutes: 0,
+      seconds: 0,
+      milliseconds: 0
+    });
+    function parse(interval) {
+      if (!interval) {
+        return ZERO_INTERVAL;
+      }
+      const matches = INTERVAL.exec(interval) || [];
+      const [
+        ,
+        yearsString,
+        monthsString,
+        daysString,
+        plusMinusTime,
+        hoursString,
+        minutesString,
+        secondsString
+      ] = matches;
+      const timeMultiplier = plusMinusTime === "-" ? -1 : 1;
+      const years = yearsString ? parseInt(yearsString, 10) : 0;
+      const months = monthsString ? parseInt(monthsString, 10) : 0;
+      const days = daysString ? parseInt(daysString, 10) : 0;
+      const hours = hoursString ? timeMultiplier * parseInt(hoursString, 10) : 0;
+      const minutes = minutesString ? timeMultiplier * parseInt(minutesString, 10) : 0;
+      const secondsFloat = parseFloat(secondsString) || 0;
+      const absSeconds = Math.floor(secondsFloat);
+      const seconds = timeMultiplier * absSeconds;
+      const milliseconds = Math.round(timeMultiplier * (secondsFloat - absSeconds) * 1e6) / 1e3;
+      return {
+        years,
+        months,
+        days,
+        hours,
+        minutes,
+        seconds,
+        milliseconds
+      };
+    }
+    __name(parse, "parse");
+    PostgresInterval.parse = parse;
+  }
+});
+
+// node_modules/postgres-bytea/decode.js
+var require_decode = __commonJS({
+  "node_modules/postgres-bytea/decode.js"(exports2, module2) {
+    "use strict";
+    module2.exports = byteaToBinary;
+    function byteaToBinary(input) {
+      if (/^\\x/.test(input)) {
+        return byteaHexFormatToBinary(input);
+      }
+      return byteaEscapeFormatToBinary(input);
+    }
+    __name(byteaToBinary, "byteaToBinary");
+    function byteaHexFormatToBinary(input) {
+      return Buffer.from(input.substr(2), "hex");
+    }
+    __name(byteaHexFormatToBinary, "byteaHexFormatToBinary");
+    function byteaEscapeFormatToBinary(input) {
+      let output = "";
+      let i = 0;
+      while (i < input.length) {
+        if (input[i] !== "\\") {
+          output += input[i];
+          ++i;
+        } else {
+          if (/[0-7]{3}/.test(input.substr(i + 1, 3))) {
+            output += String.fromCharCode(parseInt(input.substr(i + 1, 3), 8));
+            i += 4;
+          } else {
+            let backslashes = 1;
+            while (i + backslashes < input.length && input[i + backslashes] === "\\") {
+              backslashes++;
+            }
+            for (let k = 0; k < Math.floor(backslashes / 2); ++k) {
+              output += "\\";
+            }
+            i += Math.floor(backslashes / 2) * 2;
+          }
+        }
+      }
+      return Buffer.from(output, "binary");
+    }
+    __name(byteaEscapeFormatToBinary, "byteaEscapeFormatToBinary");
+  }
+});
+
+// node_modules/postgres-bytea/encoder.js
+var require_encoder = __commonJS({
+  "node_modules/postgres-bytea/encoder.js"(exports2, module2) {
+    "use strict";
+    var { Transform } = require("stream");
+    var _ByteaEncoder = class _ByteaEncoder extends Transform {
+      constructor() {
+        super();
+        this.push("\\\\x");
+      }
+      _transform(chunk, encoding, callback) {
+        this.push(chunk.toString("hex"));
+        callback();
+      }
+    };
+    __name(_ByteaEncoder, "ByteaEncoder");
+    var ByteaEncoder = _ByteaEncoder;
+    module2.exports = ByteaEncoder;
+  }
+});
+
+// node_modules/obuf/index.js
+var require_obuf = __commonJS({
+  "node_modules/obuf/index.js"(exports2, module2) {
+    var Buffer2 = require("buffer").Buffer;
+    function OffsetBuffer() {
+      this.offset = 0;
+      this.size = 0;
+      this.buffers = [];
+    }
+    __name(OffsetBuffer, "OffsetBuffer");
+    module2.exports = OffsetBuffer;
+    OffsetBuffer.prototype.isEmpty = /* @__PURE__ */ __name(function isEmpty() {
+      return this.size === 0;
+    }, "isEmpty");
+    OffsetBuffer.prototype.clone = /* @__PURE__ */ __name(function clone(size) {
+      var r = new OffsetBuffer();
+      r.offset = this.offset;
+      r.size = size;
+      r.buffers = this.buffers.slice();
+      return r;
+    }, "clone");
+    OffsetBuffer.prototype.toChunks = /* @__PURE__ */ __name(function toChunks() {
+      if (this.size === 0)
+        return [];
+      if (this.offset !== 0) {
+        this.buffers[0] = this.buffers[0].slice(this.offset);
+        this.offset = 0;
+      }
+      var chunks = [];
+      var off = 0;
+      for (var i = 0; off <= this.size && i < this.buffers.length; i++) {
+        var buf = this.buffers[i];
+        off += buf.length;
+        if (off > this.size) {
+          buf = buf.slice(0, buf.length - (off - this.size));
+          this.buffers[i] = buf;
+        }
+        chunks.push(buf);
+      }
+      if (i < this.buffers.length)
+        this.buffers.length = i;
+      return chunks;
+    }, "toChunks");
+    OffsetBuffer.prototype.toString = /* @__PURE__ */ __name(function toString(enc) {
+      return this.toChunks().map(function(c) {
+        return c.toString(enc);
+      }).join("");
+    }, "toString");
+    OffsetBuffer.prototype.use = /* @__PURE__ */ __name(function use(buf, off, n) {
+      this.buffers = [buf];
+      this.offset = off;
+      this.size = n;
+    }, "use");
+    OffsetBuffer.prototype.push = /* @__PURE__ */ __name(function push(data) {
+      if (data.length === 0)
+        return;
+      this.size += data.length;
+      this.buffers.push(data);
+    }, "push");
+    OffsetBuffer.prototype.has = /* @__PURE__ */ __name(function has(n) {
+      return this.size >= n;
+    }, "has");
+    OffsetBuffer.prototype.skip = /* @__PURE__ */ __name(function skip(n) {
+      if (this.size === 0)
+        return;
+      this.size -= n;
+      if (this.offset + n < this.buffers[0].length) {
+        this.offset += n;
+        return;
+      }
+      var left = n - (this.buffers[0].length - this.offset);
+      this.offset = 0;
+      for (var shift = 1; left > 0 && shift < this.buffers.length; shift++) {
+        var buf = this.buffers[shift];
+        if (buf.length > left) {
+          this.offset = left;
+          break;
+        }
+        left -= buf.length;
+      }
+      this.buffers = this.buffers.slice(shift);
+    }, "skip");
+    OffsetBuffer.prototype.copy = /* @__PURE__ */ __name(function copy(target, targetOff, off, n) {
+      if (this.size === 0)
+        return;
+      if (off !== 0)
+        throw new Error("Unsupported offset in .copy()");
+      var toff = targetOff;
+      var first = this.buffers[0];
+      var toCopy = Math.min(n, first.length - this.offset);
+      first.copy(target, toff, this.offset, this.offset + toCopy);
+      toff += toCopy;
+      var left = n - toCopy;
+      for (var i = 1; left > 0 && i < this.buffers.length; i++) {
+        var buf = this.buffers[i];
+        var toCopy = Math.min(left, buf.length);
+        buf.copy(target, toff, 0, toCopy);
+        toff += toCopy;
+        left -= toCopy;
+      }
+    }, "copy");
+    OffsetBuffer.prototype.take = /* @__PURE__ */ __name(function take(n) {
+      if (n === 0)
+        return new Buffer2(0);
+      this.size -= n;
+      var first = this.buffers[0].length - this.offset;
+      if (first === n) {
+        var r = this.buffers.shift();
+        if (this.offset !== 0) {
+          r = r.slice(this.offset);
+          this.offset = 0;
+        }
+        return r;
+      } else if (first > n) {
+        var r = this.buffers[0].slice(this.offset, this.offset + n);
+        this.offset += n;
+        return r;
+      }
+      var out = new Buffer2(n);
+      var toOff = 0;
+      var startOff = this.offset;
+      for (var i = 0; toOff !== n && i < this.buffers.length; i++) {
+        var buf = this.buffers[i];
+        var toCopy = Math.min(buf.length - startOff, n - toOff);
+        buf.copy(out, toOff, startOff, startOff + toCopy);
+        if (startOff + toCopy < buf.length) {
+          this.offset = startOff + toCopy;
+          break;
+        } else {
+          toOff += toCopy;
+          startOff = 0;
+        }
+      }
+      this.buffers = this.buffers.slice(i);
+      if (this.buffers.length === 0)
+        this.offset = 0;
+      return out;
+    }, "take");
+    OffsetBuffer.prototype.peekUInt8 = /* @__PURE__ */ __name(function peekUInt8() {
+      return this.buffers[0][this.offset];
+    }, "peekUInt8");
+    OffsetBuffer.prototype.readUInt8 = /* @__PURE__ */ __name(function readUInt8() {
+      this.size -= 1;
+      var first = this.buffers[0];
+      var r = first[this.offset];
+      if (++this.offset === first.length) {
+        this.offset = 0;
+        this.buffers.shift();
+      }
+      return r;
+    }, "readUInt8");
+    OffsetBuffer.prototype.readUInt16LE = /* @__PURE__ */ __name(function readUInt16LE() {
+      var first = this.buffers[0];
+      this.size -= 2;
+      var r;
+      var shift;
+      if (first.length - this.offset >= 2) {
+        r = first.readUInt16LE(this.offset);
+        shift = 0;
+        this.offset += 2;
+      } else {
+        r = first[this.offset] | this.buffers[1][0] << 8;
+        shift = 1;
+        this.offset = 1;
+      }
+      if (this.offset === this.buffers[shift].length) {
+        this.offset = 0;
+        shift++;
+      }
+      if (shift !== 0)
+        this.buffers = this.buffers.slice(shift);
+      return r;
+    }, "readUInt16LE");
+    OffsetBuffer.prototype.readUInt24LE = /* @__PURE__ */ __name(function readUInt24LE() {
+      var first = this.buffers[0];
+      var r;
+      var shift;
+      var firstHas = first.length - this.offset;
+      if (firstHas >= 3) {
+        r = first.readUInt16LE(this.offset) | first[this.offset + 2] << 16;
+        shift = 0;
+        this.offset += 3;
+      } else if (firstHas >= 2) {
+        r = first.readUInt16LE(this.offset) | this.buffers[1][0] << 16;
+        shift = 1;
+        this.offset = 1;
+      } else {
+        r = first[this.offset];
+        this.offset = 0;
+        this.buffers.shift();
+        this.size -= 1;
+        r |= this.readUInt16LE() << 8;
+        return r;
+      }
+      this.size -= 3;
+      if (this.offset === this.buffers[shift].length) {
+        this.offset = 0;
+        shift++;
+      }
+      if (shift !== 0)
+        this.buffers = this.buffers.slice(shift);
+      return r;
+    }, "readUInt24LE");
+    OffsetBuffer.prototype.readUInt32LE = /* @__PURE__ */ __name(function readUInt32LE() {
+      var first = this.buffers[0];
+      var r;
+      var shift;
+      var firstHas = first.length - this.offset;
+      if (firstHas >= 4) {
+        r = first.readUInt32LE(this.offset);
+        shift = 0;
+        this.offset += 4;
+      } else if (firstHas >= 3) {
+        r = (first.readUInt16LE(this.offset) | first[this.offset + 2] << 16) + this.buffers[1][0] * 16777216;
+        shift = 1;
+        this.offset = 1;
+      } else if (firstHas >= 2) {
+        r = first.readUInt16LE(this.offset);
+        this.offset = 0;
+        this.buffers.shift();
+        this.size -= 2;
+        r += this.readUInt16LE() * 65536;
+        return r;
+      } else {
+        r = first[this.offset];
+        this.offset = 0;
+        this.buffers.shift();
+        this.size -= 1;
+        r += this.readUInt24LE() * 256;
+        return r;
+      }
+      this.size -= 4;
+      if (this.offset === this.buffers[shift].length) {
+        this.offset = 0;
+        shift++;
+      }
+      if (shift !== 0)
+        this.buffers = this.buffers.slice(shift);
+      return r;
+    }, "readUInt32LE");
+    OffsetBuffer.prototype.readUInt16BE = /* @__PURE__ */ __name(function readUInt16BE() {
+      var r = this.readUInt16LE();
+      return (r & 255) << 8 | r >> 8;
+    }, "readUInt16BE");
+    OffsetBuffer.prototype.readUInt24BE = /* @__PURE__ */ __name(function readUInt24BE() {
+      var r = this.readUInt24LE();
+      return (r & 255) << 16 | (r >> 8 & 255) << 8 | r >> 16;
+    }, "readUInt24BE");
+    OffsetBuffer.prototype.readUInt32BE = /* @__PURE__ */ __name(function readUInt32BE() {
+      var r = this.readUInt32LE();
+      return ((r & 255) << 24 | (r >>> 8 & 255) << 16 | (r >>> 16 & 255) << 8 | r >>> 24) >>> 0;
+    }, "readUInt32BE");
+    function signedInt8(num) {
+      if (num >= 128)
+        return -(255 ^ num) - 1;
+      else
+        return num;
+    }
+    __name(signedInt8, "signedInt8");
+    OffsetBuffer.prototype.peekInt8 = /* @__PURE__ */ __name(function peekInt8() {
+      return signedInt8(this.peekUInt8());
+    }, "peekInt8");
+    OffsetBuffer.prototype.readInt8 = /* @__PURE__ */ __name(function readInt8() {
+      return signedInt8(this.readUInt8());
+    }, "readInt8");
+    function signedInt16(num) {
+      if (num >= 32768)
+        return -(65535 ^ num) - 1;
+      else
+        return num;
+    }
+    __name(signedInt16, "signedInt16");
+    OffsetBuffer.prototype.readInt16BE = /* @__PURE__ */ __name(function readInt16BE() {
+      return signedInt16(this.readUInt16BE());
+    }, "readInt16BE");
+    OffsetBuffer.prototype.readInt16LE = /* @__PURE__ */ __name(function readInt16LE() {
+      return signedInt16(this.readUInt16LE());
+    }, "readInt16LE");
+    function signedInt24(num) {
+      if (num >= 8388608)
+        return -(16777215 ^ num) - 1;
+      else
+        return num;
+    }
+    __name(signedInt24, "signedInt24");
+    OffsetBuffer.prototype.readInt24BE = /* @__PURE__ */ __name(function readInt24BE() {
+      return signedInt24(this.readUInt24BE());
+    }, "readInt24BE");
+    OffsetBuffer.prototype.readInt24LE = /* @__PURE__ */ __name(function readInt24LE() {
+      return signedInt24(this.readUInt24LE());
+    }, "readInt24LE");
+    function signedInt32(num) {
+      if (num >= 2147483648)
+        return -(4294967295 ^ num) - 1;
+      else
+        return num;
+    }
+    __name(signedInt32, "signedInt32");
+    OffsetBuffer.prototype.readInt32BE = /* @__PURE__ */ __name(function readInt32BE() {
+      return signedInt32(this.readUInt32BE());
+    }, "readInt32BE");
+    OffsetBuffer.prototype.readInt32LE = /* @__PURE__ */ __name(function readInt32LE() {
+      return signedInt32(this.readUInt32LE());
+    }, "readInt32LE");
+  }
+});
+
+// node_modules/postgres-bytea/decoder.js
+var require_decoder = __commonJS({
+  "node_modules/postgres-bytea/decoder.js"(exports2, module2) {
+    "use strict";
+    var BufferList = require_obuf();
+    var { Transform } = require("stream");
+    var State = {
+      READ_PREFIX: 1,
+      READ_DATA: 2
+    };
+    var _ByteaDecoder = class _ByteaDecoder extends Transform {
+      constructor() {
+        super();
+        this._incomingChunks = new BufferList();
+        this._state = State.READ_PREFIX;
+      }
+      _transform(chunk, encoding, callback) {
+        this._incomingChunks.push(chunk);
+        while (true) {
+          if (this._state === State.READ_PREFIX) {
+            if (this._incomingChunks.has(3)) {
+              const prefix = this._incomingChunks.take(3);
+              const prefixString = prefix.toString();
+              if (prefixString !== "\\\\x") {
+                return this.emit("error", new Error(`Expected double-escaped postgres bytea hex format prefix, received: '${prefixString}'`));
+              }
+              this._state = State.READ_DATA;
+              continue;
+            } else {
+              break;
+            }
+          }
+          if (this._state === State.READ_DATA) {
+            if (this._incomingChunks.size >= 2) {
+              let evenChunk;
+              const isEvenLength = this._incomingChunks.size % 2 === 0;
+              if (isEvenLength) {
+                evenChunk = this._incomingChunks.take(this._incomingChunks.size);
+              } else {
+                evenChunk = this._incomingChunks.take(this._incomingChunks.size - 1);
+              }
+              this.push(Buffer.from(evenChunk.toString(), "hex"));
+            }
+            break;
+          }
+        }
+        callback();
+      }
+    };
+    __name(_ByteaDecoder, "ByteaDecoder");
+    var ByteaDecoder = _ByteaDecoder;
+    module2.exports = ByteaDecoder;
+  }
+});
+
+// node_modules/postgres-bytea/index.js
+var require_postgres_bytea2 = __commonJS({
+  "node_modules/postgres-bytea/index.js"(exports2, module2) {
+    "use strict";
+    exports2 = module2.exports = require_decode();
+    exports2.Encoder = require_encoder();
+    exports2.Decoder = require_decoder();
+  }
+});
+
+// node_modules/postgres-range/index.js
+var require_postgres_range = __commonJS({
+  "node_modules/postgres-range/index.js"(exports2, module2) {
+    "use strict";
+    var RANGE_EMPTY = 1 << 1;
+    var RANGE_LB_INC = 1 << 2;
+    var RANGE_UB_INC = 1 << 3;
+    var RANGE_LB_INF = 1 << 4;
+    var RANGE_UB_INF = 1 << 5;
+    var EMPTY = "empty";
+    var INFINITY = "infinity";
+    var _RangeError = class _RangeError extends Error {
+    };
+    __name(_RangeError, "RangeError");
+    var RangeError2 = _RangeError;
+    var _Range = class _Range {
+      constructor(lower, upper, mask = 0) {
+        this.lower = lower;
+        this.upper = upper;
+        this.mask = mask;
+      }
+      /**
+       * @param {number} flag
+       */
+      hasMask(flag) {
+        return (this.mask & flag) === flag;
+      }
+      isEmpty() {
+        return this.hasMask(RANGE_EMPTY);
+      }
+      isBounded() {
+        return !this.hasMask(RANGE_LB_INF) && !this.hasMask(RANGE_UB_INF);
+      }
+      isLowerBoundClosed() {
+        return this.hasLowerBound() && this.hasMask(RANGE_LB_INC);
+      }
+      isUpperBoundClosed() {
+        return this.hasUpperBound() && this.hasMask(RANGE_UB_INC);
+      }
+      hasLowerBound() {
+        return !this.hasMask(RANGE_LB_INF);
+      }
+      hasUpperBound() {
+        return !this.hasMask(RANGE_UB_INF);
+      }
+      containsPoint(point) {
+        const l = this.hasLowerBound();
+        const u = this.hasUpperBound();
+        if (l && u) {
+          const inLower = this.hasMask(RANGE_LB_INC) ? this.lower <= point : this.lower < point;
+          const inUpper = this.hasMask(RANGE_UB_INC) ? this.upper >= point : this.upper > point;
+          return inLower && inUpper;
+        } else if (l) {
+          return this.hasMask(RANGE_LB_INC) ? this.lower <= point : this.lower < point;
+        } else if (u) {
+          return this.hasMask(RANGE_UB_INC) ? this.upper >= point : this.upper > point;
+        }
+        return true;
+      }
+      /**
+       * @param {Range} range
+       */
+      containsRange(range) {
+        return (!range.hasLowerBound() || this.containsPoint(range.lower)) && (!range.hasUpperBound() || this.containsPoint(range.upper));
+      }
+      toPostgres(prepareValue) {
+        return serialize(this, prepareValue);
+      }
+    };
+    __name(_Range, "Range");
+    var Range = _Range;
+    function parse(input, transform = (x) => x) {
+      input = input.trim();
+      if (input === EMPTY) {
+        return new Range(null, null, RANGE_EMPTY);
+      }
+      let ptr = 0;
+      let mask = 0;
+      if (input[ptr] === "[") {
+        mask |= RANGE_LB_INC;
+        ptr += 1;
+      } else if (input[ptr] === "(") {
+        ptr += 1;
+      } else {
+        throw new RangeError2(
+          `Unexpected character '${input[ptr]}'. Position: ${ptr}`
+        );
+      }
+      const lb = parseBound(input, ptr);
+      if (lb.infinite) {
+        mask |= RANGE_LB_INF;
+      }
+      ptr = lb.ptr;
+      if (input[ptr] === ",") {
+        ptr += 1;
+      } else {
+        throw new RangeError2(
+          `Expected comma as the delimiter, got '${input[ptr]}'. Position: ${ptr}`
+        );
+      }
+      const ub = parseBound(input, ptr);
+      if (ub.infinite) {
+        mask |= RANGE_UB_INF;
+      }
+      ptr = ub.ptr;
+      if (input[ptr] === "]") {
+        mask |= RANGE_UB_INC;
+        ptr += 1;
+      } else if (input[ptr] === ")") {
+        ptr += 1;
+      } else {
+        throw new RangeError2(
+          `Unexpected character '${input[ptr]}'. Position: ${ptr}`
+        );
+      }
+      let lower = null;
+      let upper = null;
+      if ((mask & RANGE_LB_INF) !== RANGE_LB_INF) {
+        lower = transform(lb.value);
+      }
+      if ((mask & RANGE_UB_INF) !== RANGE_UB_INF) {
+        upper = transform(ub.value);
+      }
+      return new Range(lower, upper, mask);
+    }
+    __name(parse, "parse");
+    function parseBound(input, ptr) {
+      if (input[ptr] === "," || input[ptr] === ")" || input[ptr] === "]") {
+        return {
+          infinite: true,
+          value: null,
+          ptr
+        };
+      } else {
+        let inQuote = false;
+        let value = "";
+        let pos = ptr;
+        while (inQuote || !(input[ptr] === "," || input[ptr] === ")" || input[ptr] === "]")) {
+          const ch = input[ptr++];
+          if (ch === void 0) {
+            throw new RangeError2(`Unexpected end of input. Position: ${ptr}`);
+          }
+          if (ch === "\\") {
+            if (input[ptr] === void 0) {
+              throw new RangeError2(`Unexpected end of input. Position: ${ptr}`);
+            }
+            value += input.slice(pos, ptr - 1) + input[ptr];
+            ptr += 1;
+            pos = ptr;
+          } else if (ch === '"') {
+            if (!inQuote) {
+              inQuote = true;
+              pos += 1;
+            } else if (input[ptr] === '"') {
+              value += input.slice(pos, ptr - 1) + input[ptr];
+              ptr += 1;
+              pos = ptr;
+            } else {
+              inQuote = false;
+              value += input.slice(pos, ptr - 1);
+              pos = ptr + 1;
+            }
+          }
+        }
+        if (ptr > pos) {
+          value += input.slice(pos, ptr);
+        }
+        if (value.endsWith(INFINITY)) {
+          return {
+            infinite: true,
+            value: null,
+            ptr
+          };
+        }
+        return {
+          infinite: false,
+          value,
+          ptr
+        };
+      }
+    }
+    __name(parseBound, "parseBound");
+    function serialize(range, format = (x) => x) {
+      if (range.hasMask(RANGE_EMPTY)) {
+        return EMPTY;
+      }
+      let s = "";
+      s += range.isLowerBoundClosed() ? "[" : "(";
+      s += range.hasLowerBound() ? serializeBound(format(range.lower)) : "";
+      s += ",";
+      s += range.hasUpperBound() ? serializeBound(format(range.upper)) : "";
+      s += range.isUpperBoundClosed() ? "]" : ")";
+      return s;
+    }
+    __name(serialize, "serialize");
+    function serializeBound(bnd) {
+      let needsQuotes = false;
+      let pos = 0;
+      let value = "";
+      if (typeof bnd !== "string") {
+        if (typeof bnd === "number" || typeof bnd === "bigint") return bnd.toString();
+        bnd = String(bnd);
+      }
+      if (bnd === null || bnd.length === 0) {
+        return '""';
+      }
+      bnd = bnd.trim();
+      for (let i = 0; i < bnd.length; i++) {
+        const ch = bnd[i];
+        if (ch === '"' || ch === "\\" || ch === "(" || ch === ")" || ch === "[" || ch === "]" || ch === "," || ch === " ") {
+          needsQuotes = true;
+          break;
+        }
+      }
+      if (needsQuotes) {
+        value += '"';
+      }
+      let ptr = 0;
+      for (; ptr < bnd.length; ptr++) {
+        const ch = bnd[ptr];
+        if (ch === '"' || ch === "\\") {
+          value += bnd.slice(pos, ptr + 1) + ch;
+          pos = ptr + 1;
+        }
+      }
+      if (ptr > pos) {
+        value += bnd.slice(pos, ptr);
+      }
+      if (needsQuotes) {
+        value += '"';
+      }
+      return value;
+    }
+    __name(serializeBound, "serializeBound");
+    module2.exports = {
+      Range,
+      RangeError: RangeError2,
+      RANGE_EMPTY,
+      RANGE_LB_INC,
+      RANGE_UB_INC,
+      RANGE_LB_INF,
+      RANGE_UB_INF,
+      parse,
+      serialize
+    };
+  }
+});
+
+// node_modules/pg-types/lib/textParsers.js
+var require_textParsers2 = __commonJS({
+  "node_modules/pg-types/lib/textParsers.js"(exports2, module2) {
+    var array = require_postgres_array2();
+    var parseTimestampTz = require_postgres_date2();
+    var parseInterval = require_postgres_interval2();
+    var parseByteA = require_postgres_bytea2();
+    var range = require_postgres_range();
+    function parseBool(value) {
+      return value === "TRUE" || value === "t" || value === "true" || value === "y" || value === "yes" || value === "on" || value === "1";
+    }
+    __name(parseBool, "parseBool");
+    function parseBoolArray(value) {
+      return array.parse(value, parseBool);
+    }
+    __name(parseBoolArray, "parseBoolArray");
+    function parseIntegerArray(value) {
+      return array.parse(value, Number);
+    }
+    __name(parseIntegerArray, "parseIntegerArray");
+    function parseBigIntegerArray(value) {
+      return array.parse(value, function(entry) {
+        return parseBigInteger(entry).trim();
+      });
+    }
+    __name(parseBigIntegerArray, "parseBigIntegerArray");
+    var parsePointArray = /* @__PURE__ */ __name(function(value) {
+      return array.parse(value, parsePoint);
+    }, "parsePointArray");
+    var parseFloatArray = /* @__PURE__ */ __name(function(value) {
+      return array.parse(value, parseFloat);
+    }, "parseFloatArray");
+    var parseStringArray = /* @__PURE__ */ __name(function(value) {
+      return array.parse(value, void 0);
+    }, "parseStringArray");
+    var parseTimestamp = /* @__PURE__ */ __name(function(value) {
+      const utc = value.endsWith(" BC") ? value.slice(0, -3) + "Z BC" : value + "Z";
+      return parseTimestampTz(utc);
+    }, "parseTimestamp");
+    var parseTimestampArray = /* @__PURE__ */ __name(function(value) {
+      return array.parse(value, parseTimestamp);
+    }, "parseTimestampArray");
+    var parseTimestampTzArray = /* @__PURE__ */ __name(function(value) {
+      return array.parse(value, parseTimestampTz);
+    }, "parseTimestampTzArray");
+    var parseIntervalArray = /* @__PURE__ */ __name(function(value) {
+      return array.parse(value, parseInterval);
+    }, "parseIntervalArray");
+    var parseByteAArray = /* @__PURE__ */ __name(function(value) {
+      return array.parse(value, parseByteA);
+    }, "parseByteAArray");
+    var parseBigInteger = /* @__PURE__ */ __name(function(value) {
+      const valStr = String(value);
+      if (/^\d+$/.test(valStr)) {
+        return valStr;
+      }
+      return value;
+    }, "parseBigInteger");
+    var parseJsonArray = /* @__PURE__ */ __name(function(value) {
+      return array.parse(value, JSON.parse);
+    }, "parseJsonArray");
+    var parsePoint = /* @__PURE__ */ __name(function(value) {
+      if (value[0] !== "(") {
+        return null;
+      }
+      value = value.substring(1, value.length - 1).split(",");
+      return {
+        x: parseFloat(value[0]),
+        y: parseFloat(value[1])
+      };
+    }, "parsePoint");
+    var parseCircle = /* @__PURE__ */ __name(function(value) {
+      if (value[0] !== "<" && value[1] !== "(") {
+        return null;
+      }
+      let point = "(";
+      let radius = "";
+      let pointParsed = false;
+      for (let i = 2; i < value.length - 1; i++) {
+        if (!pointParsed) {
+          point += value[i];
+        }
+        if (value[i] === ")") {
+          pointParsed = true;
+          continue;
+        } else if (!pointParsed) {
+          continue;
+        }
+        if (value[i] === ",") {
+          continue;
+        }
+        radius += value[i];
+      }
+      const result = parsePoint(point);
+      result.radius = parseFloat(radius);
+      return result;
+    }, "parseCircle");
+    function parseInt4Range(raw) {
+      return range.parse(raw, Number);
+    }
+    __name(parseInt4Range, "parseInt4Range");
+    function parseNumRange(raw) {
+      return range.parse(raw, parseFloat);
+    }
+    __name(parseNumRange, "parseNumRange");
+    function parseInt8Range(raw) {
+      return range.parse(raw, parseBigInteger);
+    }
+    __name(parseInt8Range, "parseInt8Range");
+    function parseTimestampRange(raw) {
+      return range.parse(raw, parseTimestamp);
+    }
+    __name(parseTimestampRange, "parseTimestampRange");
+    function parseTimestampTzRange(raw) {
+      return range.parse(raw, parseTimestampTz);
+    }
+    __name(parseTimestampTzRange, "parseTimestampTzRange");
+    var init = /* @__PURE__ */ __name(function(register) {
+      register(20, parseBigInteger);
+      register(21, Number);
+      register(23, Number);
+      register(26, Number);
+      register(700, parseFloat);
+      register(701, parseFloat);
+      register(16, parseBool);
+      register(1114, parseTimestamp);
+      register(1184, parseTimestampTz);
+      register(600, parsePoint);
+      register(651, parseStringArray);
+      register(718, parseCircle);
+      register(1e3, parseBoolArray);
+      register(1001, parseByteAArray);
+      register(1005, parseIntegerArray);
+      register(1007, parseIntegerArray);
+      register(1028, parseIntegerArray);
+      register(1016, parseBigIntegerArray);
+      register(1017, parsePointArray);
+      register(1021, parseFloatArray);
+      register(1022, parseFloatArray);
+      register(1231, parseStringArray);
+      register(1014, parseStringArray);
+      register(1015, parseStringArray);
+      register(1008, parseStringArray);
+      register(1009, parseStringArray);
+      register(1040, parseStringArray);
+      register(1041, parseStringArray);
+      register(1115, parseTimestampArray);
+      register(1182, parseStringArray);
+      register(1185, parseTimestampTzArray);
+      register(1186, parseInterval);
+      register(1187, parseIntervalArray);
+      register(17, parseByteA);
+      register(114, JSON.parse);
+      register(3802, JSON.parse);
+      register(199, parseJsonArray);
+      register(3807, parseJsonArray);
+      register(3904, parseInt4Range);
+      register(3906, parseNumRange);
+      register(3907, parseStringArray);
+      register(3908, parseTimestampRange);
+      register(3910, parseTimestampTzRange);
+      register(3912, range.parse);
+      register(3926, parseInt8Range);
+      register(2951, parseStringArray);
+      register(791, parseStringArray);
+      register(1183, parseStringArray);
+      register(1270, parseStringArray);
+    }, "init");
+    module2.exports = {
+      init
+    };
+  }
+});
+
+// node_modules/pg-numeric/index.js
+var require_pg_numeric = __commonJS({
+  "node_modules/pg-numeric/index.js"(exports2, module2) {
+    "use strict";
+    var readDigit = /* @__PURE__ */ __name((buffer, index) => {
+      const digit = buffer.readUInt16BE(8 + 2 * index);
+      if (digit > 9999) {
+        throw new RangeError("Invalid numeric digit: " + digit);
+      }
+      return digit;
+    }, "readDigit");
+    var readNumeric = /* @__PURE__ */ __name((buffer) => {
+      const ndigits = buffer.readUInt16BE(0);
+      let weight = buffer.readInt16BE(2);
+      const sign = buffer.readUInt16BE(4);
+      const dscale = buffer.readUInt16BE(6);
+      let signText;
+      let isNegativeZero;
+      switch (sign) {
+        case 0:
+          signText = "";
+          isNegativeZero = false;
+          break;
+        case 16384:
+          signText = "-";
+          isNegativeZero = true;
+          break;
+        case 49152:
+          return "NaN";
+        default:
+          throw new RangeError("Invalid numeric sign: 0x" + sign.toString(16));
+      }
+      if (2 * ndigits !== buffer.length - 8) {
+        throw new RangeError("Invalid numeric length: " + buffer.length + " bytes of data representing " + ndigits + " digits");
+      }
+      if (dscale > 16383) {
+        throw new RangeError("Invalid numeric dscale: 0x" + dscale.toString(16));
+      }
+      let result = signText;
+      let i = 0;
+      integerPart: {
+        for (; ; ) {
+          if (i >= ndigits) {
+            weight = -1;
+          }
+          if (weight < 0) {
+            result += "0";
+            break integerPart;
+          }
+          const digit = readDigit(buffer, i);
+          i++;
+          weight--;
+          if (digit !== 0) {
+            isNegativeZero = false;
+            result += String(digit);
+            break;
+          }
+        }
+        while (weight >= 0 && i < ndigits) {
+          const digit = readDigit(buffer, i);
+          i++;
+          weight--;
+          result += String(1e4 + digit).substring(1);
+        }
+        while (weight >= 0) {
+          result += "0000";
+          weight--;
+        }
+      }
+      fractionalPart: if (dscale !== 0) {
+        result += ".";
+        const omitted = -1 - weight;
+        if (omitted > 0) {
+          if (4 * omitted > dscale) {
+            result += "0".repeat(dscale);
+            break fractionalPart;
+          }
+          result += "0".repeat(4 * omitted);
+        }
+        while (-4 * weight <= dscale) {
+          const digit = i < ndigits ? readDigit(buffer, i) : 0;
+          i++;
+          weight--;
+          if (isNegativeZero && digit !== 0) {
+            isNegativeZero = false;
+          }
+          result += String(1e4 + digit).substring(1);
+        }
+        {
+          const digit = i < ndigits ? readDigit(buffer, i) : 0;
+          result += String(1e4 + digit).substr(1, dscale % 4);
+          if (isNegativeZero && digit >= Math.pow(10, 4 - dscale % 4)) {
+            isNegativeZero = false;
+          }
+        }
+      }
+      return isNegativeZero ? result.substring(1) : result;
+    }, "readNumeric");
+    module2.exports = readNumeric;
+  }
+});
+
+// node_modules/pg-types/lib/binaryParsers.js
+var require_binaryParsers2 = __commonJS({
+  "node_modules/pg-types/lib/binaryParsers.js"(exports2, module2) {
+    var parseInt64 = require_pg_int8();
+    var parseNumeric = require_pg_numeric();
+    var parseInt16 = /* @__PURE__ */ __name(function(value) {
+      return value.readInt16BE(0);
+    }, "parseInt16");
+    var parseInt32 = /* @__PURE__ */ __name(function(value) {
+      return value.readInt32BE(0);
+    }, "parseInt32");
+    var parseFloat32 = /* @__PURE__ */ __name(function(value) {
+      return value.readFloatBE(0);
+    }, "parseFloat32");
+    var parseFloat64 = /* @__PURE__ */ __name(function(value) {
+      return value.readDoubleBE(0);
+    }, "parseFloat64");
+    var parseTimestampUTC = /* @__PURE__ */ __name(function(value) {
+      const rawValue = 4294967296 * value.readInt32BE(0) + value.readUInt32BE(4);
+      const result = new Date(Math.round(rawValue / 1e3) + 9466848e5);
+      return result;
+    }, "parseTimestampUTC");
+    var parseArray = /* @__PURE__ */ __name(function(value) {
+      const dim = value.readInt32BE(0);
+      const elementType = value.readUInt32BE(8);
+      let offset = 12;
+      const dims = [];
+      for (let i = 0; i < dim; i++) {
+        dims[i] = value.readInt32BE(offset);
+        offset += 4;
+        offset += 4;
+      }
+      const parseElement = /* @__PURE__ */ __name(function(elementType2) {
+        const length = value.readInt32BE(offset);
+        offset += 4;
+        if (length === -1) {
+          return null;
+        }
+        let result;
+        if (elementType2 === 23) {
+          result = value.readInt32BE(offset);
+          offset += length;
+          return result;
+        } else if (elementType2 === 20) {
+          result = parseInt64(value.slice(offset, offset += length));
+          return result;
+        } else if (elementType2 === 25) {
+          result = value.toString("utf8", offset, offset += length);
+          return result;
+        } else {
+          throw new Error("ElementType not implemented: " + elementType2);
+        }
+      }, "parseElement");
+      const parse = /* @__PURE__ */ __name(function(dimension, elementType2) {
+        const array = [];
+        let i;
+        if (dimension.length > 1) {
+          const count = dimension.shift();
+          for (i = 0; i < count; i++) {
+            array[i] = parse(dimension, elementType2);
+          }
+          dimension.unshift(count);
+        } else {
+          for (i = 0; i < dimension[0]; i++) {
+            array[i] = parseElement(elementType2);
+          }
+        }
+        return array;
+      }, "parse");
+      return parse(dims, elementType);
+    }, "parseArray");
+    var parseText = /* @__PURE__ */ __name(function(value) {
+      return value.toString("utf8");
+    }, "parseText");
+    var parseBool = /* @__PURE__ */ __name(function(value) {
+      return value[0] !== 0;
+    }, "parseBool");
+    var init = /* @__PURE__ */ __name(function(register) {
+      register(20, parseInt64);
+      register(21, parseInt16);
+      register(23, parseInt32);
+      register(26, parseInt32);
+      register(1700, parseNumeric);
+      register(700, parseFloat32);
+      register(701, parseFloat64);
+      register(16, parseBool);
+      register(1114, parseTimestampUTC);
+      register(1184, parseTimestampUTC);
+      register(1e3, parseArray);
+      register(1007, parseArray);
+      register(1016, parseArray);
+      register(1008, parseArray);
+      register(1009, parseArray);
+      register(25, parseText);
+    }, "init");
+    module2.exports = {
+      init
+    };
+  }
+});
+
+// node_modules/pg-types/lib/builtins.js
+var require_builtins2 = __commonJS({
+  "node_modules/pg-types/lib/builtins.js"(exports2, module2) {
+    module2.exports = {
+      BOOL: 16,
+      BYTEA: 17,
+      CHAR: 18,
+      INT8: 20,
+      INT2: 21,
+      INT4: 23,
+      REGPROC: 24,
+      TEXT: 25,
+      OID: 26,
+      TID: 27,
+      XID: 28,
+      CID: 29,
+      JSON: 114,
+      XML: 142,
+      PG_NODE_TREE: 194,
+      SMGR: 210,
+      PATH: 602,
+      POLYGON: 604,
+      CIDR: 650,
+      FLOAT4: 700,
+      FLOAT8: 701,
+      ABSTIME: 702,
+      RELTIME: 703,
+      TINTERVAL: 704,
+      CIRCLE: 718,
+      MACADDR8: 774,
+      MONEY: 790,
+      MACADDR: 829,
+      INET: 869,
+      ACLITEM: 1033,
+      BPCHAR: 1042,
+      VARCHAR: 1043,
+      DATE: 1082,
+      TIME: 1083,
+      TIMESTAMP: 1114,
+      TIMESTAMPTZ: 1184,
+      INTERVAL: 1186,
+      TIMETZ: 1266,
+      BIT: 1560,
+      VARBIT: 1562,
+      NUMERIC: 1700,
+      REFCURSOR: 1790,
+      REGPROCEDURE: 2202,
+      REGOPER: 2203,
+      REGOPERATOR: 2204,
+      REGCLASS: 2205,
+      REGTYPE: 2206,
+      UUID: 2950,
+      TXID_SNAPSHOT: 2970,
+      PG_LSN: 3220,
+      PG_NDISTINCT: 3361,
+      PG_DEPENDENCIES: 3402,
+      TSVECTOR: 3614,
+      TSQUERY: 3615,
+      GTSVECTOR: 3642,
+      REGCONFIG: 3734,
+      REGDICTIONARY: 3769,
+      JSONB: 3802,
+      INT4RANGE: 3904,
+      NUMRANGE: 3906,
+      TSRANGE: 3908,
+      TSTZRANGE: 3910,
+      DATERANGE: 3912,
+      INT8RANGE: 3926,
+      JSONPATH: 4072,
+      REGNAMESPACE: 4089,
+      REGROLE: 4096,
+      REGCOLLATION: 4191,
+      INT4MULTIRANGE: 4451,
+      NUMMULTIRANGE: 4532,
+      TSMULTIRANGE: 4533,
+      TSTZMULTIRANGE: 4534,
+      DATEMULTIRANGE: 4535,
+      INT8MULTIRANGE: 4536,
+      PG_BRIN_BLOOM_SUMMARY: 4600,
+      PG_BRIN_MINMAX_MULTI_SUMMARY: 4601,
+      PG_MCV_LIST: 5017,
+      PG_SNAPSHOT: 5038,
+      XID8: 5069
+    };
+  }
+});
+
+// node_modules/pg-types/index.js
+var require_pg_types2 = __commonJS({
+  "node_modules/pg-types/index.js"(exports2) {
+    var textParsers = require_textParsers2();
+    var binaryParsers = require_binaryParsers2();
+    var builtinTypes = require_builtins2();
+    exports2.getTypeParser = getTypeParser;
+    exports2.setTypeParser = setTypeParser;
+    exports2.builtins = builtinTypes;
+    var typeParsers = {
+      text: {},
+      binary: {}
+    };
+    var noParse = String;
+    function getTypeParser(oid, format) {
+      format = format || "text";
+      if (!typeParsers[format]) {
+        return noParse;
+      }
+      return typeParsers[format][oid] || noParse;
+    }
+    __name(getTypeParser, "getTypeParser");
+    function setTypeParser(oid, format, parseFn) {
+      if (typeof format === "function") {
+        parseFn = format;
+        format = "text";
+      }
+      if (!Number.isInteger(oid)) {
+        throw new TypeError("oid must be an integer: " + oid);
+      }
+      typeParsers[format][oid] = parseFn;
+    }
+    __name(setTypeParser, "setTypeParser");
+    textParsers.init(function(oid, converter) {
+      typeParsers.text[oid] = converter;
+    });
+    binaryParsers.init(function(oid, converter) {
+      typeParsers.binary[oid] = converter;
+    });
+  }
+});
+
 // src/index.ts
 var index_exports = {};
 __export(index_exports, {
@@ -5467,6 +7128,7 @@ __export(index_exports, {
   TypeOverridesImpl: () => TypeOverridesImpl,
   builtins: () => builtins,
   createErrorFromResponse: () => createErrorFromResponse,
+  default: () => index_default,
   defaults: () => defaults2,
   escapeIdentifier: () => escapeIdentifier2,
   escapeLiteral: () => escapeLiteral2,
@@ -5570,6 +7232,135 @@ var _Pool = class _Pool extends Pool {
 };
 __name(_Pool, "Pool");
 var Pool2 = _Pool;
+
+// src/types.ts
+var builtins = {
+  BOOL: 16,
+  BYTEA: 17,
+  CHAR: 18,
+  INT8: 20,
+  INT2: 21,
+  INT4: 23,
+  REGPROC: 24,
+  TEXT: 25,
+  OID: 26,
+  TID: 27,
+  XID: 28,
+  CID: 29,
+  JSON: 114,
+  XML: 142,
+  PG_NODE_TREE: 194,
+  SMGR: 210,
+  POINT: 600,
+  LSEG: 601,
+  PATH: 602,
+  BOX: 603,
+  POLYGON: 604,
+  LINE: 628,
+  LINE_SEGMENT: 629,
+  CIDR: 650,
+  FLOAT4: 700,
+  FLOAT8: 701,
+  ABSTIME: 702,
+  RELTIME: 703,
+  TINTERVAL: 704,
+  CIRCLE: 718,
+  MACADDR8: 774,
+  MONEY: 790,
+  MACADDR: 829,
+  INET: 869,
+  ACLITEM: 1033,
+  BPCHAR: 1042,
+  VARCHAR: 1043,
+  DATE: 1082,
+  TIME: 1083,
+  TIMESTAMP: 1114,
+  TIMESTAMPTZ: 1184,
+  INTERVAL: 1186,
+  TIMETZ: 1266,
+  BIT: 1560,
+  VARBIT: 1562,
+  NUMERIC: 1700,
+  REFCURSOR: 1790,
+  REGPROCEDURE: 2202,
+  REGOPER: 2203,
+  REGOPERATOR: 2204,
+  REGCLASS: 2205,
+  REGTYPE: 2206,
+  UUID: 2950,
+  TXID_SNAPSHOT: 2970,
+  PG_LSN: 3220,
+  PG_NDISTINCT: 3361,
+  PG_DEPENDENCIES: 3402,
+  TSVECTOR: 3614,
+  TSQUERY: 3615,
+  GTSVECTOR: 3642,
+  JSONB: 3802,
+  JSONPATH: 4072,
+  INT4RANGE: 3904,
+  INT8RANGE: 3926,
+  NUMRANGE: 3906,
+  TSRANGE: 3908,
+  TSTZRANGE: 3910,
+  DATERANGE: 3912,
+  INT4MULTIRANGE: 4451,
+  INT8MULTIRANGE: 4536,
+  NUMMULTIRANGE: 4532,
+  TSMULTIRANGE: 4533,
+  TSTZMULTIRANGE: 4534,
+  DATEMULTIRANGE: 4535
+};
+var defaults2 = {
+  host: "127.0.0.1",
+  port: 443,
+  database: "",
+  user: "",
+  password: "",
+  ssl: false,
+  connectionTimeoutMillis: 1e4,
+  statement_timeout: 0,
+  query_timeout: 0,
+  keepalives: 1,
+  keepalives_idle: 0,
+  application_name: "",
+  idle_in_transaction_session_timeout: 0
+};
+var defaultGetParser = /* @__PURE__ */ __name(() => (v) => v, "defaultGetParser");
+try {
+  const pgTypes = require_pg_types2();
+  defaultGetParser = /* @__PURE__ */ __name((oid) => pgTypes.getTypeParser(oid), "defaultGetParser");
+} catch {
+}
+var _TypeOverridesImpl = class _TypeOverridesImpl {
+  constructor() {
+    this.parsers = /* @__PURE__ */ new Map();
+  }
+  getTypeParser(oid) {
+    if (this.parsers.has(oid)) return this.parsers.get(oid);
+    return defaultGetParser(oid);
+  }
+  setTypeParser(oid, parser) {
+    this.parsers.set(oid, parser);
+  }
+};
+__name(_TypeOverridesImpl, "TypeOverridesImpl");
+var TypeOverridesImpl = _TypeOverridesImpl;
+
+// src/types-shim.ts
+var typeOverrides = new TypeOverridesImpl();
+var types2 = {
+  builtins,
+  setTypeParser(oid, parser) {
+    if (Array.isArray(oid)) {
+      oid.forEach((o) => typeOverrides.setTypeParser(o, parser));
+    } else {
+      typeOverrides.setTypeParser(oid, parser);
+    }
+  },
+  getTypeParser(oid) {
+    return typeOverrides.getTypeParser(oid);
+  }
+};
 
 // src/errors.ts
 var _DatabaseError = class _DatabaseError extends Error {
@@ -5726,130 +7517,9 @@ function escapeIdentifier2(str) {
 }
 __name(escapeIdentifier2, "escapeIdentifier");
 
-// src/types.ts
-var builtins = {
-  BOOL: 16,
-  BYTEA: 17,
-  CHAR: 18,
-  INT8: 20,
-  INT2: 21,
-  INT4: 23,
-  REGPROC: 24,
-  TEXT: 25,
-  OID: 26,
-  TID: 27,
-  XID: 28,
-  CID: 29,
-  JSON: 114,
-  XML: 142,
-  PG_NODE_TREE: 194,
-  SMGR: 210,
-  POINT: 600,
-  LSEG: 601,
-  PATH: 602,
-  BOX: 603,
-  POLYGON: 604,
-  LINE: 628,
-  LINE_SEGMENT: 629,
-  CIDR: 650,
-  FLOAT4: 700,
-  FLOAT8: 701,
-  ABSTIME: 702,
-  RELTIME: 703,
-  TINTERVAL: 704,
-  CIRCLE: 718,
-  MACADDR8: 774,
-  MONEY: 790,
-  MACADDR: 829,
-  INET: 869,
-  ACLITEM: 1033,
-  BPCHAR: 1042,
-  VARCHAR: 1043,
-  DATE: 1082,
-  TIME: 1083,
-  TIMESTAMP: 1114,
-  TIMESTAMPTZ: 1184,
-  INTERVAL: 1186,
-  TIMETZ: 1266,
-  BIT: 1560,
-  VARBIT: 1562,
-  NUMERIC: 1700,
-  REFCURSOR: 1790,
-  REGPROCEDURE: 2202,
-  REGOPER: 2203,
-  REGOPERATOR: 2204,
-  REGCLASS: 2205,
-  REGTYPE: 2206,
-  UUID: 2950,
-  TXID_SNAPSHOT: 2970,
-  PG_LSN: 3220,
-  PG_NDISTINCT: 3361,
-  PG_DEPENDENCIES: 3402,
-  TSVECTOR: 3614,
-  TSQUERY: 3615,
-  GTSVECTOR: 3642,
-  JSONB: 3802,
-  JSONPATH: 4072,
-  INT4RANGE: 3904,
-  INT8RANGE: 3926,
-  NUMRANGE: 3906,
-  TSRANGE: 3908,
-  TSTZRANGE: 3910,
-  DATERANGE: 3912,
-  INT4MULTIRANGE: 4451,
-  INT8MULTIRANGE: 4536,
-  NUMMULTIRANGE: 4532,
-  TSMULTIRANGE: 4533,
-  TSTZMULTIRANGE: 4534,
-  DATEMULTIRANGE: 4535
-};
-var defaults2 = {
-  host: "127.0.0.1",
-  port: 443,
-  database: "",
-  user: "",
-  password: "",
-  ssl: false,
-  connectionTimeoutMillis: 1e4,
-  statement_timeout: 0,
-  query_timeout: 0,
-  keepalives: 1,
-  keepalives_idle: 0,
-  application_name: "",
-  idle_in_transaction_session_timeout: 0
-};
-var _TypeOverridesImpl = class _TypeOverridesImpl {
-  constructor() {
-    this.parsers = /* @__PURE__ */ new Map();
-  }
-  getTypeParser(oid) {
-    return this.parsers.get(oid) || ((v) => v);
-  }
-  setTypeParser(oid, parser) {
-    this.parsers.set(oid, parser);
-  }
-};
-__name(_TypeOverridesImpl, "TypeOverridesImpl");
-var TypeOverridesImpl = _TypeOverridesImpl;
-
-// src/types-shim.ts
-var typeOverrides = new TypeOverridesImpl();
-var types2 = {
-  builtins,
-  setTypeParser(oid, parser) {
-    if (Array.isArray(oid)) {
-      oid.forEach((o) => typeOverrides.setTypeParser(o, parser));
-    } else {
-      typeOverrides.setTypeParser(oid, parser);
-    }
-  },
-  getTypeParser(oid) {
-    return typeOverrides.getTypeParser(oid);
-  }
-};
-
 // src/index.ts
 var native = null;
+var index_default = { Pool: Pool2, Client: Client2, types: types2 };
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
   Client,

@@ -568,30 +568,57 @@ Each client gets a dedicated Sandbox container + Postgres + PgBouncer + WAL-G. N
 
 ---
 
-## 13. Build Phases
+## 13. Production Readiness
 
-| Phase | What | Status |
-|---|---|---|---|---|
-| 1 | Container: Postgres + PgBouncer + WAL-G | ✅ Done |
-| 2 | Provisioning pipeline (DO + Sandbox) | ✅ Done |
-| 3 | HTTP Query API (psql --csv) | ✅ Done |
-| 4 | sql-bridge (Go + pgx, production query engine) | ✅ Done |
-| 5 | R2 backup system (base backup + WAL archiving) | ✅ Done |
-| 6 | Multi-statement SQL + transaction support | ✅ Done |
-| 7 | Container eviction + auto-restore from R2 | ✅ Done |
-| 8 | AWS_ENDPOINT fix (WAL-G ignored R2 endpoint) | ✅ Done |
-| 9 | Tier 2 extensions (pgvector, postgis, pgrouting, h3, pg_cron, pg_partman, pg_repack, hypopg, pgaudit, pg_hint_plan, rum) | ✅ Done |
-| 10 | Tier system + auto-tuning (pgTune formulas from tier spec) | ✅ Done |
-| 11 | API Key authentication (pod_v1_* + sha256 Bearer auth) | ✅ Done |
-| 12 | Analytics Engine metrics (platform-wide QPS/latency) | 🔜 Next |
-| 13 | WebSocket transport (pg wire protocol over WS) | ✅ Done |
-| 14 | `@podgres/pg` — drop-in `pg` replacement (WebSocket socket) | ✅ Done |
-| 15 | drizzle-kit generate + migrate + push over WebSocket | ✅ Done |
-| 16 | Concurrent connection support (100 WS, 99% success) | ✅ Done |
-| 17 | SUPERUSER grant for `CREATE EXTENSION` | ✅ Done |
-| 18 | LISTEN/NOTIFY (pub/sub over WebSocket) | ✅ Done |
-| 19 | Read-only recovery fix (`recovery_target_action = promote`) | ✅ Done |
-| 20 | WS bypass PgBouncer (direct to Postgres for session support) | ✅ Done |
-| 21 | Outerbase Studio embed | 🔜 Future |
-| 22 | Prisma adapter | 🔜 Future |
-| 23 | Spectrum for direct psql (launch) | 🔜 On launch |
+### Phase Summary
+
+| Phase | Area | Status |
+|-------|------|--------|
+| **Alpha** | Core infrastructure (container, provisioning, HTTP API, R2 backup, tiers, auth) | ✅ Complete |
+| **Beta** | ORM compatibility (WebSocket, `@podgres/pg`, drizzle-kit, LISTEN/NOTIFY, recovery) | ✅ Complete |
+| **GA** | Developer experience (`@podgres/client`, docs, billing) | 🔜 In progress |
+| **Post-GA** | Extras (Outerbase, Prisma, Spectrum, branching, replicas) | 🔜 Future |
+
+### Alpha — Core Infrastructure
+
+| # | What | Status |
+|---|---|---|
+| 1 | Container: PostgreSQL 16 + PgBouncer + WAL-G + pgvector, postgis, extensions | ✅ |
+| 2 | Provisioning pipeline (DO + Sandbox — initdb, user, database) | ✅ |
+| 3 | HTTP Query API (sql-bridge Go binary with pgx, typed JSON) | ✅ |
+| 4 | Multi-statement SQL + transaction support | ✅ |
+| 5 | R2 backup system (WAL archiving + base backup + cold-start restore) | ✅ |
+| 6 | Container eviction on idle + auto-restore from R2 | ✅ |
+| 7 | Tier system (free/starter/pro/business/enterprise) + auto-tuning (pgTune) | ✅ |
+| 8 | API Key authentication (pod_v1_* + sha256 Bearer auth) | ✅ |
+| 9 | WAL-G endpoint fix (`AWS_ENDPOINT` vs `AWS_ENDPOINT_URL`) | ✅ |
+
+### Beta — ORM Compatibility
+
+| # | What | Status |
+|---|---|---|
+| 10 | WebSocket transport (pg wire protocol over wss://) | ✅ |
+| 11 | `@podgres/pg` — drop-in `pg` replacement (WebSocketSocket) | ✅ |
+| 12 | Published to npm (`@podgres/pg@0.1.0`) | ✅ |
+| 13 | drizzle-kit generate + migrate + push over WebSocket | ✅ |
+| 14 | Concurrent connection support (100 WS, 99% success) | ✅ |
+| 15 | SUPERUSER grant for `CREATE EXTENSION` (pgvector, etc.) | ✅ |
+| 16 | LISTEN/NOTIFY (pub/sub over WebSocket, 6/6 deliveries verified) | ✅ |
+| 17 | Read-only recovery fix (`recovery_target_action = promote`) | ✅ |
+| 18 | WS bypass PgBouncer (direct to Postgres for session support) | ✅ |
+
+### GA Launch — Developer Experience
+
+| # | What | Status |
+|---|---|---|
+| 19 | `@podgres/client` (lightweight HTTP SDK for Workers + Node.js) | 🔜 Next |
+| 20 | Quickstart docs (copy-paste for 3 access patterns) | 🔜 Next |
+| 21 | Analytics Engine metrics (platform-wide QPS/latency) | 🔜 Next |
+
+### Post-GA
+
+| # | What | Status |
+|---|---|---|
+| 22 | Outerbase Studio embed (web SQL editor) | 🔜 Future |
+| 23 | Prisma driver adapter | 🔜 Future |
+| 24 | Spectrum for direct psql | 🔜 On launch |

@@ -161,11 +161,18 @@ export const defaults = {
 	idle_in_transaction_session_timeout: 0,
 };
 
+let defaultGetParser: (oid: number) => TypeParser = () => (v: string) => v;
+try {
+	const pgTypes = require('pg-types');
+	defaultGetParser = (oid: number) => pgTypes.getTypeParser(oid);
+} catch {}
+
 export class TypeOverridesImpl implements TypeOverrides {
 	private parsers: Map<number, TypeParser> = new Map();
 
 	getTypeParser(oid: number): TypeParser {
-		return this.parsers.get(oid) || ((v: string) => v);
+		if (this.parsers.has(oid)) return this.parsers.get(oid)!;
+		return defaultGetParser(oid);
 	}
 
 	setTypeParser(oid: number, parser: TypeParser): void {

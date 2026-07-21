@@ -3,6 +3,7 @@ import type { DurableObjectState } from '@cloudflare/workers-types';
 import type { Env, Region, Tier } from '../types';
 import { TIERS } from '../types';
 import { classifyQuery, writeQueryMetric } from '../metrics';
+import { recordUsageDirect, getUsageSummary, recordComputeSession, canRunQuery } from '../billing';
 
 const WS_BRIDGE_PORT = 5434;
 
@@ -197,6 +198,12 @@ export class PodgresSandboxBase extends Sandbox {
 				return await this.handleMetrics();
 			}
 
+			if (url.pathname === '/usage' && request.method === 'GET') {
+				const authErr = await this.validateRequestKey(request);
+				if (authErr) return authErr;
+				return await this.handleUsage(request);
+			}
+
 			if (url.pathname === '/refresh-pg-stat' && request.method === 'POST') {
 				const { db } = await request.json() as { db: string };
 				const result = await this.doState.storage.get<any>('provision_result');
@@ -262,6 +269,7 @@ exec /usr/local/bin/wal-g "$@"
 
 		try {
 			console.log(`[PodgresSandbox] Provisioning client=${clientId} region=${region} tier=${this.tier}`);
+			await this.doState.storage.put('compute_start_at', Date.now());
 
 			const resources = await detectResources((cmd) => this.exec(cmd));
 			const tierInfo = TIERS[this.tier as Tier] || TIERS.free;
@@ -309,7 +317,6 @@ exec /usr/local/bin/wal-g "$@"
 			if (!hasBackup) {
 				await this.createQueryUser(dbPassword);
 				await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements;'"`);
-				await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d template1 -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements;'"`);
 				const bp = await this.exec(
 					`. /etc/wal-g.env && PGHOST=127.0.0.1 PGPORT=${PG_PORT} PGUSER=postgres timeout 30 wal-g backup-push ${PGDATA} --verify 2>&1`
 				);
@@ -378,6 +385,7 @@ exec /usr/local/bin/wal-g "$@"
 		if (pgCheck.stdout.trim() === 'ready') return;
 
 		console.log(`[PodgresSandbox] Postgres not running, restoring from backup...`);
+		await this.doState.storage.put('compute_start_at', Date.now());
 		const hasBackup = (await this.doState.storage.get<boolean>('has_backup')) ?? false;
 		if (!hasBackup) throw new Error('No backup available for restore');
 
@@ -401,7 +409,6 @@ exec /usr/local/bin/wal-g "$@"
 		}
 
 		await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements;'"`);
-		await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d template1 -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements;'"`);
 
 		const result = await this.doState.storage.get<any>('provision_result');
 		await this.writeFile('/etc/pgbouncer/userlist.txt', `"${result?.user || 'podgres'}" "${this.getDbPassword(result)}"`);
@@ -549,6 +556,16 @@ exec /usr/local/bin/wal-g "$@"
 		const clientId = result.clientId as string;
 		await this.ensurePostgres(clientId);
 
+		// Check balance before executing query
+		try {
+			const check = await canRunQuery((this.env as Env).DB, clientId, this.tier);
+			if (!check.allowed) {
+				return Response.json({ error: check.reason || 'Insufficient balance' }, { status: 402 });
+			}
+		} catch (e: any) {
+			console.error(`[PodgresSandbox] balance check failed: ${e.message}`);
+		}
+
 		const { sql, params } = await request.json() as { sql: string; params?: any[] };
 		if (!sql) return Response.json({ error: 'sql is required' }, { status: 400 });
 
@@ -566,12 +583,18 @@ exec /usr/local/bin/wal-g "$@"
 
 			if (res.exitCode !== 0) {
 				writeQueryMetric(this.env as any, clientId, this.tier, 'error', durationMs, 0);
+				this.doState.waitUntil(
+					recordUsageDirect((this.env as Env).DB, clientId, this.tier, durationMs, 'error', 0)
+				);
 				return Response.json({ error: res.stderr || 'Query failed' }, { status: 400 });
 			}
 
 			const parsed = JSON.parse(res.stdout.trim());
 			const rowCount = parsed.rowCount ?? parsed.rows?.length ?? 0;
 			writeQueryMetric(this.env as any, clientId, this.tier, queryType, durationMs, rowCount);
+			this.doState.waitUntil(
+				recordUsageDirect((this.env as Env).DB, clientId, this.tier, durationMs, queryType, rowCount)
+			);
 
 			this.doState.waitUntil(
 				(this.env as Env).PG_STAT_QUEUE.send({ clientId, db, tier: this.tier })
@@ -581,6 +604,9 @@ exec /usr/local/bin/wal-g "$@"
 		} catch (err: any) {
 			const durationMs = Math.round(performance.now() - bridgeStart);
 			writeQueryMetric(this.env as any, clientId, this.tier, 'error', durationMs, 0);
+			this.doState.waitUntil(
+				recordUsageDirect((this.env as Env).DB, clientId, this.tier, durationMs, 'error', 0)
+			);
 			return Response.json({ error: err.message }, { status: 500 });
 		}
 	}
@@ -596,6 +622,18 @@ exec /usr/local/bin/wal-g "$@"
 		});
 	}
 
+	private async handleUsage(request: Request): Promise<Response> {
+		const result = await this.doState.storage.get<any>('provision_result');
+		if (!result) return Response.json({ error: 'Not provisioned' }, { status: 400 });
+
+		const url = new URL(request.url);
+		const hours = parseInt(url.searchParams.get('hours') || '24');
+
+		const db = (this.env as Env).DB;
+		const summary = await getUsageSummary(db, result.clientId);
+		return Response.json(summary);
+	}
+
 	private async handleDestroy(): Promise<Response> {
 		try {
 			const bp = await this.exec(`. /etc/wal-g.env && PGHOST=127.0.0.1 PGPORT=${PG_PORT} PGUSER=postgres timeout 30 wal-g backup-push ${PGDATA} --verify 2>&1`);
@@ -607,6 +645,23 @@ exec /usr/local/bin/wal-g "$@"
 			await this.exec('pkill -f sql-bridge 2>/dev/null || true');
 		} catch {
 			// Best-effort
+		}
+
+		// Record compute session before destroying
+		const computeStartAt = await this.doState.storage.get<number>('compute_start_at');
+		const result = await this.doState.storage.get<any>('provision_result');
+		if (computeStartAt && result?.clientId) {
+			try {
+				await recordComputeSession(
+					(this.env as Env).DB,
+					result.clientId,
+					this.tier,
+					computeStartAt,
+					Date.now(),
+				);
+			} catch (e: any) {
+				console.error(`[PodgresSandbox] recordComputeSession failed: ${e.message}`);
+			}
 		}
 
 		await this.destroy();

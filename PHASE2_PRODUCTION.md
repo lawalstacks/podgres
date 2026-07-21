@@ -1,25 +1,29 @@
 # Podgres — Production Phase
 
-**Status**: Planning  
-**Date**: 2026-07-18  
+**Status**: Beta — ORM layer complete, GA next  
+**Date**: 2026-07-21  
 **Author**: Miiglu LTD
 
 ---
 
 ## Overview
 
-Phase 2 takes Podgres from working prototype to production-ready DBaaS. Four pillars:
+Phase 2 takes Podgres from working prototype to production-ready DBaaS. Four pillars, two now complete:
 
-| Pillar | What | Why |
-|---|---|---|
-| Instrumentation | Usage tracking, query perf, storage metrics | Billing, monitoring, debugging |
-| ORM Adapters | HTTP-native Drizzle/Prisma drivers | Developers use their ORM, not raw SQL |
-| Read Replicas | Second Sandbox in different region | Scale reads, geo-locality |
-| Dashboard + Admin | User UI + admin panel | Self-service, observability |
+| Pillar | Status | What | Why |
+|---|---|---|---|
+| Instrumentation | 🔜 GA | Usage tracking, query perf, storage metrics | Billing, monitoring, debugging |
+| ORM Adapters | ✅ Done | `@podgres/pg` WebSocket drop-in + drizzle-kit | Developers use their ORM, not raw SQL |
+| Read Replicas | 🔜 Future | Second Sandbox in different region | Scale reads, geo-locality |
+| Dashboard + Admin | 🔜 Future | User UI + admin panel | Self-service, observability |
+
+### What changed from original plan
+
+The original spec proposed an HTTP proxy endpoint (`/orm-proxy`) for ORM compatibility. We went further: built a full WebSocket transport (`@podgres/pg`) that replaces `pg`'s TCP socket with WebSocket, enabling *any* tool that uses `pg` — drizzle-kit, TypeORM, Sequelize, Knex — via npm `overrides`. This is more powerful (transactions, LISTEN/NOTIFY, prepared statements) and requires zero server-side ORM-specific endpoints.
 
 ---
 
-## Pillar 1: Instrumentation
+## Pillar 1: Instrumentation (🔜 GA)
 
 ### 1.1 Per-Query Metrics (inside DO)
 
@@ -146,116 +150,104 @@ POST /v1/databases/:id/api-keys
 → { "name": "production" }
 → { "key": "pod_v1_...", "keyId": "k_abc", "createdAt": "..." }
 ```
-Plaintext key returned once. User must save it. Dashboard shows key prefix + last 4 chars for identification.
+Plaintext key returned once. User must save it.
 
-### 5.2 Request Authentication
+### 5.2 Request Authentication — Two Modes
 
-Every API call includes the key in an HTTP header:
+**HTTP mode** (fetch, curl, Workers): API key in `Authorization: Bearer` header.
 
 ```
-POST /v1/query
-Authorization: Bearer pod_v1_aBcDeF...
-X-Database-Id: acme
+POST /v1/databases/:id/query
+Authorization: Bearer pod_v1_...
 Content-Type: application/json
-
 { "sql": "SELECT * FROM users WHERE id = $1", "params": [1] }
 ```
 
-**Validation flow**:
+**WebSocket mode** (`@podgres/pg`): API key embedded in connection string. The sql-bridge `--ws` inside the container validates the `Authorization: Bearer <key>` header from the WebSocket upgrade request.
+
+```
+postgresql://podgres:POD_V1_API_KEY@podgres.workers.dev:443/DATABASE_ID
+                     ↑ API key used as password in URL
+```
+
+**HTTP validation flow**:
 1. Worker parses `Authorization` header, extracts key
-2. Resolves `X-Database-Id` to Durable Object
-3. DO fetches stored `sha256(key_hash)` from its storage
+2. Routes to PodgresSandbox DO via `getSandboxStub`
+3. DO fetches stored `sha256(key_hash)` from storage
 4. DO computes `sha256(incoming_key)`, compares
 5. Match → execute query. No match → 401
 
-### 5.3 Environment Variable Setup
+**WebSocket validation flow**:
+1. Route handler calls `stub.fetch('http://do/prepare-ws', authHeaders)`
+2. DO validates API key via `validateRequestKey` (same sha256 comparison)
+3. DO starts sql-bridge `--ws` bridge process with `--api-key` flag
+4. Route handler calls `getSandbox().wsConnect(req, 5434)` — tunnels WS to container
+5. sql-bridge's WS upgrade handler validates `Authorization: Bearer <key>` against its `--api-key` flag
+6. On match: upgrades to WebSocket. On mismatch: 401.
+7. Once upgraded, sql-bridge opens a raw TCP tunnel from WebSocket → Postgres :5433
+8. No further auth needed — the pg wire protocol frames flow directly
 
-Node.js / NestJS / TypeScript:
-```env
-PODGRES_API_KEY=pod_v1_aBcDeF...
-PODGRES_DB_ID=acme
-```
+### 5.3 Two Access Patterns
 
+| Pattern | Transport | Use | For |
+|---|---|---|---|
+| **HTTP API** | `POST /query` via `fetch()` | One-shot queries, Workers, curl | Any runtime |
+| **`@podgres/pg`** | WebSocket wss:// (pg wire protocol) | Sessions, transactions, migrations, LISTEN/NOTIFY | Node.js, drizzle-kit, ORMs |
+
+**HTTP mode** — simple, stateless, perfect for Workers:
 ```ts
-import { createPodgresClient } from '@podgres/client';
-
-const db = createPodgresClient();
-
-// Raw SQL
-const { rows } = await db.query('SELECT * FROM users WHERE id = $1', [1]);
+const res = await fetch(`https://podgres.workers.dev/v1/databases/${id}/query`, {
+  method: 'POST',
+  headers: { Authorization: `Bearer ${apiKey}` },
+  body: JSON.stringify({ sql: 'SELECT * FROM users', params: [] }),
+})
 ```
 
-Python (Django / FastAPI):
-```env
-PODGRES_API_KEY=pod_v1_aBcDeF...
-PODGRES_DB_ID=acme
+**WebSocket mode** — full pg compatibility via `@podgres/pg`:
+```json
+{
+  "dependencies": { "pg": "npm:@podgres/pg@^0.1.0" },
+  "overrides": { "pg": "npm:@podgres/pg@^0.1.0" }
+}
 ```
-
-```python
-from podgres import PodgresClient
-
-db = PodgresClient()
-rows = db.query("SELECT * FROM users WHERE id = %s", [1])
-```
-
-### 5.4 ORM Connection Flow
-
-**Drizzle**: Uses `drizzle-orm/pg-proxy` — sends each query as HTTP POST. Transactions are batched into single multi-statement requests.
-
 ```ts
-import { drizzle } from 'drizzle-orm/pg-proxy';
-
-const db = drizzle(async (sql, params) => {
-  const res = await fetch('https://podgres.dev/v1/query', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${process.env.PODGRES_API_KEY}`,
-      'X-Database-Id': process.env.PODGRES_DB_ID!,
-    },
-    body: JSON.stringify({ sql, params }),
-  });
-  return res.json();
-});
-
-// Works normally — Drizzle batches transactions internally
-await db.transaction(async (tx) => {
-  await tx.insert(users).values({ name: 'Alice' });
-  await tx.insert(orders).values({ userId: 1, total: 100 });
-});
-// → Single HTTP request: BEGIN; INSERT INTO users ...; INSERT INTO orders ...; COMMIT;
+const { Client } = require('@podgres/pg')
+const client = new Client({ connectionString: 'postgresql://podgres:KEY@host:443/DB' })
+await client.connect()
+const { rows } = await client.query('SELECT * FROM users')
 ```
 
-**Prisma**: Custom adapter via `@prisma/adapter-pg-proxy` pattern. Same flow — all SQL over HTTP POST.
+### 5.4 Transaction Model
 
-### 5.5 Transaction Model
+Two modes:
 
-Transactions work because ORMs can batch into one request:
+| Mode | How transactions work | Supported by |
+|---|---|---|
+| **HTTP** | Multi-statement batch: `BEGIN; INSERT; COMMIT` in one request | curl, Workers, Drizzle pg-proxy |
+| **WebSocket** | Full pg wire protocol: `BEGIN` → `INSERT` → `COMMIT` across separate `query()` calls | `@podgres/pg` Client/Pool |
 
-| ORM | How transactions work |
-|---|---|
-| Drizzle | `db.transaction(tx => ...)` — all statements in one HTTP call |
-| Prisma | `prisma.$transaction([...])` — batch in one HTTP call |
-| Raw SQL | `BEGIN; INSERT; COMMIT` — single multi-statement request |
+WebSocket mode uses a persistent connection (1 WS = 1 postgres session). Each WS bypasses PgBouncer and connects directly to Postgres :5433, preserving session state (LISTEN, prepared statements, SET variables, temp tables).
 
-No open TCP connection = no long-lived transactions. Every request is atomic.
+PgBouncer (transaction mode) is for HTTP queries only — they are stateless one-shots that benefit from connection pooling.
 
-### 5.6 Security Boundaries
+### 5.5 Security Boundaries
 
 ```
-User's App
-  │  HTTPS (encrypted in transit)
+User's App (HTTP or WebSocket)
+  │  HTTPS/WSS (encrypted in transit)
   ▼
 Cloudflare Edge (TLS termination, DDoS protection)
-  │  X-Real-IP, rate limiting
+  │  
   ▼
-Worker (validates API key format, routes to DO)
-  │  sha256(key) comparison
+Worker (validates API key format, routes to DO or Sandbox)
+  │  sha256(key) comparison in DO
   ▼
 Durable Object (state: key hash, provision config)
-  │  Executes only if key matches
+  │  Executes HTTP queries via sql-bridge -file
   ▼
-Sandbox Container (Postgres, no key access)
-  │  Queries are parameterized, no shell injection
+Sandbox Container (Postgres, no key access for HTTP)
+  │  WS: sql-bridge --ws validates key, tunnels raw TCP to :5433
+  │  HTTP: sql-bridge -file connects to PgBouncer :5432
   ▼
 Postgres (data at rest)
 ```
@@ -264,47 +256,80 @@ Postgres (data at rest)
 |---|---|
 | API key | Database access — rotate via dashboard |
 | DO storage | Key hashes — never leaves DO memory |
-| Sandbox | No key access — only receives pre-validated queries |
+| sql-bridge `--ws` | Validates WS upgrade `Authorization` header before tunnel |
+| Sandbox | HTTP queries: no key access — only receives pre-validated queries |
 | R2 | Backups are isolated per-client prefix |
 | Cloudflare Edge | DDoS, TLS, rate limiting built-in |
+
+### 5.6 ORM Compatibility
+
+**Drizzle Kit** — Works via npm `overrides` redirecting `pg` → `@podgres/pg`:
+
+```ts
+// drizzle.config.ts
+export default defineConfig({
+  dialect: "postgresql",
+  schema: "./schema.ts",
+  dbCredentials: {
+    url: "postgresql://podgres:KEY@podgres.workers.dev:443/DB_ID"
+  },
+});
+```
+
+```bash
+npx drizzle-kit generate   # ✅ Works
+npx drizzle-kit migrate    # ✅ Works
+npx drizzle-kit push       # ✅ Works
+```
+
+**Drizzle ORM (in-app)** — Two options:
+
+1. WebSocket via `@podgres/pg` overrides (same as drizzle-kit):
+```ts
+const client = new Client({ connectionString: '...' })
+await client.connect()
+const db = drizzle(client)
+```
+
+2. HTTP via `drizzle-orm/pg-proxy`:
+```ts
+const db = drizzle(async (sql, params) => {
+  const res = await fetch('https://podgres.workers.dev/v1/databases/DB/query', {
+    method: 'POST', headers: { Authorization: `Bearer KEY` },
+    body: JSON.stringify({ sql, params }),
+  })
+  return res.json()
+})
+```
+
+**Prisma** — 🔜 Future. Prisma uses its own engine, not `pg`. A driver adapter would be needed.
+
+**TypeORM, Sequelize, Knex** — Should work via `overrides` (untested).
 
 ### 5.7 Environment Variable Cheat Sheet
 
 | Framework | Env Vars | Client |
 |---|---|---|
-| Node.js | `PODGRES_API_KEY`, `PODGRES_DB_ID` | `@podgres/client` |
-| NestJS | Same + ConfigModule | `@podgres/client` |
-| Python / FastAPI | Same | `podgres` (pip) |
-| Django | Same + `DATABASES` custom backend | `django-podgres` |
-| Next.js | Same + `NEXT_PUBLIC_*` for client | `@podgres/client` |
-| Workers | `env.PODGRES_API_KEY` in binding | `@podgres/client/workers` |
+| Node.js (WS mode) | Connection string | `pg` overrides → `@podgres/pg` |
+| Node.js (HTTP mode) | `PODGRES_API_KEY`, `PODGRES_DB_ID` | Raw `fetch()` or `@podgres/client` (future) |
+| NestJS | Same options | Same |
+| Python / FastAPI | `PODGRES_API_KEY`, `PODGRES_DB_ID` | Raw `httpx` (future `podgres` pip) |
+| Next.js | Same | Same |
+| Workers | `env.PODGRES_API_KEY` | Raw `fetch()` or `@podgres/client/workers` (future) |
 
 ---
 
 ## Migrations
 
-### Problem
-Most migration tools (Prisma Migrate, Alembic, Flyway) expect a persistent TCP connection. Podgres is HTTP-native.
+### Solution
 
-### Solution — Three Approaches
+Migrations work via `@podgres/pg` — a drop-in `pg` replacement with WebSocket transport. Any tool that uses `pg` under the hood works via npm `overrides`.
 
-#### Approach 1: Raw SQL (already works)
-Multi-statement DDL sent via the query API. Users manage their own migration files and apply them manually:
-
-```bash
-# Apply migration
-curl -X POST https://podgres.dev/v1/query \
-  -H "Authorization: Bearer pod_v1_..." \
-  -d '{"sql": "CREATE TABLE IF NOT EXISTS _podgres_migrations (id serial primary key, name text unique, applied_at timestamptz default now()); ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url text; INSERT INTO _podgres_migrations (name) VALUES ('\''002_add_avatar'\'');"}'
-```
-
-Simple, works today, no dependencies. Best for small teams.
-
-#### Approach 2: Drizzle Kit (recommended for Node.js)
-Drizzle Kit works over the pg-proxy HTTP adapter. Users define schema in TypeScript and run `drizzle-kit push` or `drizzle-kit generate` + `drizzle-kit migrate` — all over HTTP:
+#### Drizzle Kit (recommended)
+Drizzle Kit calls `require('pg')` internally. With `overrides` redirecting `pg` → `@podgres/pg`, it works transparently over WebSocket:
 
 ```ts
-// schema.ts — standard Drizzle schema
+// schema.ts
 export const users = pgTable('users', {
   id: serial('id').primaryKey(),
   email: text('email').notNull().unique(),
@@ -313,146 +338,91 @@ export const users = pgTable('users', {
 });
 ```
 
+```json
+// package.json
+{
+  "dependencies": { "pg": "npm:@podgres/pg@^0.1.0" },
+  "overrides": { "pg": "npm:@podgres/pg@^0.1.0" }
+}
+```
+
 ```bash
-# Drizzle Kit generates SQL migration files from schema diffs
-npx drizzle-kit generate
-# Drizzle Kit applies migrations over HTTP POST (through our proxy)
-npx drizzle-kit migrate
+npx drizzle-kit generate   # ✅ Generates SQL from schema diff
+npx drizzle-kit migrate    # ✅ Applies migrations over WebSocket
+npx drizzle-kit push       # ✅ Pushes schema directly
 ```
 
 Drizzle tracks applied migrations in a `__drizzle_migrations` table automatically.
 
-#### Approach 3: Podgres CLI (universal)
-Custom CLI that works with any language:
+#### Raw SQL (curl / any language)
+Multi-statement DDL via HTTP:
 
 ```bash
-# Install
-npm install -g @podgres/cli
-# or
-pip install podgres-cli
-
-# Configure
-export PODGRES_API_KEY=pod_v1_...
-export PODGRES_DB_ID=acme
-
-# Run migrations from SQL files
-podgres migrate ./migrations/
+curl -X POST https://podgres.workers.dev/v1/databases/DB_ID/query \
+  -H "Authorization: Bearer pod_v1_..." \
+  -d '{"sql": "CREATE TABLE users (id serial primary key, email text unique); ALTER TABLE users ADD COLUMN name text;"}'
 ```
 
-**How it works**:
-1. Reads SQL files from `./migrations/` (sorted by name: `001_create_users.sql`, `002_add_index.sql`)
-2. Sends each file as a multi-statement query via the HTTP API
-3. Tracks applied migrations in `_podgres_migrations` table
-4. Skips already-applied migrations (idempotent)
-
-**Migration file format**:
-```sql
--- 001_create_users.sql
-CREATE TABLE users (
-  id serial primary key,
-  email text not null unique,
-  name text,
-  created_at timestamptz default now()
-);
-
--- Seed data (optional, runs as part of same multi-statement)
-INSERT INTO users (email, name) VALUES ('admin@example.com', 'Admin');
-```
-
-```sql
--- 002_add_avatar.sql
-ALTER TABLE users ADD COLUMN avatar_url text;
-CREATE INDEX idx_users_email ON users (email);
-```
-
-**CLI output**:
-```
-$ podgres migrate ./migrations/
-✓ 001_create_users.sql  (12.3ms)
-✓ 002_add_avatar.sql    (3.1ms)
-  → Database is up to date
-```
+#### Implementation detail
+`@podgres/pg` bundles pg source code and replaces its `net.Socket` with `WebSocketSocket` (esbuild net-alias plugin). The WebSocket connects to the Podgres worker, which tunnels it to sql-bridge `--ws` inside the container, which opens a raw TCP tunnel to Postgres :5433. The pg wire protocol flows unmodified — pg's startup, auth, Parse/Bind/Execute, and termination sequences all work natively.
 
 ### Recommendation
 
 | Use case | Approach |
 |---|---|
-| Solo dev, small project | Raw SQL via query API |
-| Node.js / TypeScript team | Drizzle Kit + pg-proxy |
-| Python / Django / multi-language | Podgres CLI |
-| CI/CD pipeline | Podgres CLI (idempotent, no DB state needed) |
+| Node.js / TypeScript team | Drizzle Kit + `@podgres/pg` overrides |
+| Any language, CI/CD | Raw SQL via HTTP API |
+| Python / Django | Raw HTTP via `httpx` (future `podgres` pip client) |
 
-All three are supported — users pick their comfort level.
+Both approaches are supported and tested.
 
-## Pillar 2: HTTP ORM Adapters
+## Pillar 2: ORM Adapters — `@podgres/pg`
 
-### 2.1 Architecture
+### 2.1 Architecture Decision
 
-ORM → HTTP → Podgres Query API → sql-bridge → Postgres.
+We chose **WebSocket `pg` drop-in** over HTTP proxy. Rationale:
+
+| Approach | Pros | Cons |
+|---|---|---|
+| HTTP proxy endpoint | Simple, no client dep | Per-ORM adapter needed, no LISTEN/NOTIFY, no real transactions |
+| `@podgres/pg` (WebSocket) | Works with ANY `pg`-based tool, full session support | Requires npm `overrides`, Node.js only |
+
+The WebSocket approach covers drizzle-kit, TypeORM, Sequelize, Knex — all future-proof. No per-ORM adapter code needed.
+
+### 2.2 How It Works
 
 ```
-Drizzle ORM ──→ drizzle-orm/pg-proxy ──→ POST /query ──→ sql-bridge
-Prisma       ──→ @prisma/adapter-pg-proxy ──→ POST /query ──→ sql-bridge
+drizzle-kit → require('pg') → @podgres/pg (via overrides)
+  → pg wire protocol over WebSocket
+  → Worker route handler → DO /prepare-ws (auth + bridge start)
+  → getSandbox().wsConnect(req, 5434) → tunnel WS to container
+  → sql-bridge --ws (raw TCP tunnel) → Postgres :5433
 ```
 
-### 2.2 Drizzle pg-proxy Driver
+Key details:
+- pg source is bundled at build time via esbuild (devDependency, not runtime)
+- `require('net')` inside pg's source is aliased to `WebSocketSocket` (socket.ts)
+- `ssl: false` forced in client constructor (wss:// handles encryption)
+- `database: 'podgres'` override + connectionString stripped to prevent re-parsing
+- WS bypasses PgBouncer (direct to Postgres) for LISTEN/NOTIFY and session support
 
-Add a `/proxy/drizzle` endpoint that accepts Drizzle's proxy format:
+### 2.3 HTTP Client Package (Future)
 
-```typescript
-// Drizzle calls this function for every query
-const db = drizzle(async (sql: string, params: any[]) => {
-  const res = await fetch(`https://podgres.dev/v1/databases/${id}/query`, {
-    method: 'POST',
-    body: JSON.stringify({ sql, params }),
-  });
-  const data = await res.json();
-  // Drizzle expects { rows: any[] }
-  return { rows: data.rows ?? [] };
-});
-
-// Usage — standard Drizzle
-await db.select().from(users).where(eq(users.email, email));
-```
-
-### 2.3 Prisma Adapter
-
-Prisma requires `@prisma/adapter-pg-proxy`. Our query endpoint returns:
-- `rows`: array of row objects
-- `fields`: column names (for Prisma to map types)
-
-```prisma
-generator client {
-  provider        = "prisma-client-js"
-  previewFeatures = ["driverAdapters"]
-}
-
-datasource db {
-  provider = "postgresql"
-  url      = env("DATABASE_URL")  // proxied through our HTTP API
-}
-```
-
-### 2.4 Implementation
-
-New endpoint: `POST /v1/databases/:id/orm-proxy`
-
-Same as `/query` but returns response in ORM-native format (Drizzle/Prisma compatible). Detects adapter via header (`X-ORM-Adapter: drizzle` or `X-ORM-Adapter: prisma`).
-
-### 2.5 HTTP Client Package
+A lightweight `@podgres/client` (HTTP only, no pg bundling) is planned:
 
 ```typescript
 npm install @podgres/client
 
 import { Podgres } from '@podgres/client';
-
 const db = new Podgres({ databaseId: 'acme', apiKey: '...' });
 await db.query('SELECT * FROM users WHERE id = $1', [1]);
 ```
 
+~50 lines, thin `fetch()` wrapper. Useful for Workers and simple Node.js scripts that don't need `pg` wire protocol.
+
 ---
 
-## Pillar 3: Read Replicas
+## Pillar 3: Read Replicas (🔜 Future)
 
 ### 3.1 Architecture
 
@@ -499,14 +469,34 @@ await db.query('SELECT * FROM users WHERE id = $1', [1]);
 | Delete replica | `DELETE /v1/replicas/:id` |
 | List replicas | `GET /v1/databases/:id/replicas` |
 
-### 3.4 Limitations (v1)
+### 3.4 Sharding (🔜 Investigate)
+
+Splitting data across multiple independent databases, each holding a subset. Two levels:
+
+- **Application-level** (user owns routing): User provisions separate Podgres databases per shard, routes queries themselves. Zero infra complexity on Podgres side.
+- **Proxy-level** (Podgres owns routing): Transparent query-aware proxy (like Vitess/Citus) between client and Postgres. Significant engineering. Not viable for v1.
+
+**Podgres approach**: User-layer by default. Document the pattern. Proxy-level sharding is post-GA if demand arises. Most edge apps are better served by read replicas + regional data sharding at the app level.
+
+### 3.5 Write Replicas (🔜 Investigate)
+
+Write replicas (multi-master / active-active) where every replica accepts writes. Significantly more complex than read replicas:
+
+- **Conflict resolution**: Two concurrent UPDATEs to the same row in different regions — no consensus without application-level CRDT or last-writer-wins
+- **Postgres lacks built-in multi-master** — would need pglogical bidirectional with custom conflict handlers, or a middleware like pgBDR
+- **Industry state**: No major Postgres provider offers write replicas. Neon, Supabase, AWS Aurora all avoid it. CockroachDB does it but isn't Postgres-compatible
+
+**Podgres approach**: Not planned for v1. If needed, the most viable path is application-level — provision separate databases per region and let the app manage sync. Most edge apps already handle this (regional data shards).
+
+### 3.5 Limitations (v1)
 - Asynchronous replication — lag depends on WAL shipping speed
 - Manual region selection — no automatic geo-routing yet
 - One replica per database initially
+- Write replicas not supported
 
 ---
 
-## Pillar 4: User Dashboard + Admin
+## Pillar 4: User Dashboard + Admin (🔜 Future)
 
 ### 4.1 User-Facing API Endpoints
 
@@ -518,7 +508,8 @@ await db.query('SELECT * FROM users WHERE id = $1', [1]);
 | `DELETE` | `/v1/databases/:id` | Destroy |
 | `POST` | `/v1/databases/:id/stop` | Evict + restore |
 | `POST` | `/v1/databases/:id/query` | Run SQL |
-| `POST` | `/v1/databases/:id/orm-proxy` | ORM query |
+| `WS` | `/v1/databases/:id/ws` | WebSocket pg wire protocol (used by `@podgres/pg`) |
+| `POST` | `/v1/databases/:id/orm-proxy` | ORM query (not needed — use `@podgres/pg` overrides) |
 | `GET` | `/v1/databases/:id/metrics` | Query perf, usage |
 | `GET` | `/v1/databases/:id/storage` | Storage breakdown |
 | `GET` | `/v1/databases/:id/backups` | List R2 backups |
@@ -526,6 +517,9 @@ await db.query('SELECT * FROM users WHERE id = $1', [1]);
 | `POST` | `/v1/databases/:id/replicas` | Create replica |
 | `GET` | `/v1/databases/:id/replicas` | List replicas |
 | `DELETE` | `/v1/databases/:id/replicas/:rid` | Delete replica |
+| `POST` | `/v1/databases/:id/branches` | Create branch |
+| `GET` | `/v1/databases/:id/branches` | List branches |
+| `DELETE` | `/v1/databases/:id/branches/:bid` | Delete branch |
 
 ### 4.2 User Dashboard (React Router v7)
 
@@ -580,6 +574,95 @@ Separate from user dashboard. For Miiglu ops.
 
 ---
 
+## Pillar 5: Database Branching (🔜 Future)
+
+Branching creates independent, read-write clones of a database — like `git branch` for your data. Each branch is a full, isolated Podgres instance provisioned from a snapshot of the parent.
+
+### 5.1 Why Branching
+
+| Use case | Without branching | With branching |
+|---|---|---|
+| Test migrations | Run against production (risky) or dev (different data shape) | Branch → test migration → delete branch |
+| Preview environments | Shared staging DB, collisions | Isolated DB per PR, auto-deleted on merge |
+| Experimentation | One shared dev DB, no safety net | Branch, break it, delete it |
+| Data seeding | Run seed scripts repeatedly | Branch from seeded parent, always fresh |
+
+### 5.2 Architecture
+
+Branching reuses the existing backup/restore pipeline — no shared storage layer needed:
+
+```
+Parent: podgres_v1_acme (Sandbox DO + Container)
+  │  WAL-G → R2: clients/acme/basebackups_005/LATEST
+  │
+  │  POST /v1/databases/acme/branches { name: "feat-preview" }
+  ▼
+Control Plane
+  │  1. Triggers backup-push on parent (ensures fresh snapshot)
+  │  2. Provisions new DO + Container (acme-branch-feat-preview)
+  │  3. New container backup-fetches from parent's R2 prefix
+  │  4. New container starts Postgres, creates credentials
+  │  5. Returns: postgresql://...@.../acme-branch-feat-preview
+  │
+  ▼
+Branch: acme-branch-feat-preview (separate Sandbox, own DO, own R2 prefix)
+  - Fully independent: read-write from birth
+  - Own API keys, own connection string
+  - Parent continues unaffected
+  - No streaming replication — independent Postgres process
+```
+
+**Backward WAL archive**: The branch inherits the parent's WAL archive at branch time, then writes its own WAL to `clients/acme-branch-feat-preview/` going forward. The parent's archive is read-only for the branch — it shares the base backup but diverges immediately.
+
+### 5.3 API
+
+| Method | Path | Purpose |
+|---|---|---|
+| `POST` | `/v1/databases/:id/branches` | Create branch `{ name, tier? }` |
+| `GET` | `/v1/databases/:id/branches` | List branches with status |
+| `DELETE` | `/v1/databases/:id/branches/:bid` | Destroy branch |
+
+**Create response**:
+```json
+{
+  "branchId": "b_8f3a2c",
+  "name": "feat-preview",
+  "connectionString": "postgresql://podgres:KEY@podgres.workers.dev:443/acme-branch-feat-preview",
+  "status": "active",
+  "parentId": "acme",
+  "createdAt": 1721600000000
+}
+```
+
+### 5.4 Branch Lifecycle
+
+| Phase | What happens |
+|---|---|
+| **Creating** | Control plane triggers backup-push on parent, provisions new Sandbox DO + Container, container does backup-fetch → start Postgres → create creds → mark active |
+| **Active** | Full read-write, independent, billed as a separate database |
+| **Deleting** | Final backup-push to R2 (retained for configurable period), then destroy container + DO |
+| **Deleted** | Metadata retained for N days for accidental-delete recovery, then pruned |
+
+### 5.5 Limitations (v1)
+
+- Branch takes a full snapshot — not instant (depends on WAL-G backup-push time)
+- Each branch is a full container: consumes resources independently
+- No merge/upstream sync — branches never re-sync with parent after creation
+- Manual deletion required — no auto-expiry yet
+- Branches inherit parent's tier by default, can be overridden on create
+
+### 5.6 Future Improvements
+
+| Improvement | Why |
+|---|---|
+| **WAL-based branching** | Create branch from a point in time (PITR), not just latest — for "branch at migration X" |
+| **Thin clones** | Share base data via WAL replay instead of full copy — faster branch creation |
+| **Auto-expiry** | TTL branches: `--expires-in 24h` |
+| **PR integration** | GitHub webhook → auto-create branch, run tests, auto-delete |
+| **Schema diff** | After branch work, diff against parent for migration generation |
+
+---
+
 ## Cloudflare Tool Usage
 
 | Tool | Use | Why |
@@ -594,22 +677,30 @@ Separate from user dashboard. For Miiglu ops.
 
 ---
 
-## Build Phases
+## Build Phases (Actual)
 
-| Phase | What | Time |
+| Phase | What | Status |
 |---|---|---|
-| 1 | pg_stat_statements + config rebuild | Immediate |
-| 2 | Per-query metrics + DO storage accumulation | Week 1 |
-| 3 | Analytics Engine write | Week 1 |
-| 4 | D1 billing table + Queue flush | Week 2 |
-| 5 | Storage measurement (R2 list + PGDATA du) | Week 2 |
-| 6 | Metrics API endpoints | Week 2 |
-| 7 | ORM proxy endpoint | Week 3 |
-| 8 | @podgres/client npm package | Week 3 |
-| 9 | Read replica (single) | Week 4-5 |
-| 10 | User dashboard (MVP) | Week 5-6 |
-| 11 | Admin panel (MVP) | Week 6 |
-| 12 | Beta testing + polish | Week 7-8 |
+| 1 | pg_stat_statements + shared_preload_libraries config | ✅ Done |
+| 2 | WebSocket transport (sql-bridge `--ws` mode, raw TCP tunnel) | ✅ Done |
+| 3 | `@podgres/pg` — esbuild bundle + net-alias + WebSocketSocket | ✅ Done |
+| 4 | PgBouncer config fixes (user, pidfile, stale socket, auth_type=trust) | ✅ Done |
+| 5 | WS bypass PgBouncer (direct Postgres for LISTEN/NOTIFY + sessions) | ✅ Done |
+| 6 | Read-only recovery fix (`recovery_target_action = promote`) | ✅ Done |
+| 7 | drizzle-kit generate + migrate + push end-to-end | ✅ Done |
+| 8 | Concurrent load test (100 WS, 99% success) | ✅ Done |
+| 9 | `@podgres/pg` published to npm (`@podgres/pg@0.1.0`) | ✅ Done |
+| 10 | `@podgres/client` HTTP SDK | ✅ Done |
+| 11 | Query instrumentation (classifyQuery, Analytics Engine write, pg_stat_statements) | ✅ Done |
+| 12 | D1 hourly billing aggregation (schema, billing.ts, recordUsage in handleQuery, /usage endpoint) | 🔜 Next |
+| 13 | Shared tier types extracted to src/tiers.ts (reusable by dashboard) | ✅ Done |
+| 14 | TIER_SPEC.md published — official tier definitions + pricing | ✅ Done |
+| 13 | Read replica (single) | 🔜 Future |
+| 15 | Database branching — snapshot-based clones | 🔜 Future |
+| 16 | User dashboard (MVP) | 🔜 Future |
+| 17 | Admin panel (MVP) | 🔜 Future |
+
+**Key change from original plan**: Phase 7 (ORM proxy endpoint) was replaced by the more powerful WebSocket `@podgres/pg` approach. No server-side ORM-specific endpoints needed.
 
 ---
 
@@ -617,6 +708,10 @@ Separate from user dashboard. For Miiglu ops.
 
 1. **pg_stat_statements is free** — already in Postgres, just needs loading. Skip building our own query analysis.
 2. **Analytics Engine for perf data, D1 for billing** — Analytics Engine is write-optimized for time-series; D1 is for immutable billing records.
-3. **ORM proxy is a thin wrapper** — no complex SQL parsing. Drizzle/Prisma send parameterized SQL, we pass through to sql-bridge. Just need response format negotiation.
-4. **Single replica first** — prove the pglogical streaming works before adding multi-region topology.
-5. **Dashboard SSR on Workers** — same stack as Miiglu dashboard, low latency.
+3. **`@podgres/pg` over HTTP proxy** — Instead of building per-ORM adapter endpoints, bundle `pg` source with WebSocket transport. Any `pg`-dependent tool works via npm `overrides`. Zero server-side ORM code needed.
+4. **WS bypasses PgBouncer** — PgBouncer transaction mode breaks LISTEN/NOTIFY. WS connections are persistent anyway (no pooling benefit), so route them directly to Postgres :5433 for full session support.
+5. **`recovery_target_action = promote`** — Postgres auto-promotes after WAL replay on cold start. Without this, databases stay read-only after container eviction + restore.
+6. **API key in connection string** — Drizzle Kit and pg tools need a single URL string. We encode API key as password in `postgresql://podgres:KEY@host:443/DB_ID` format. The key is extracted by `@podgres/pg`'s connection parser and sent as `Authorization: Bearer` header in the WebSocket upgrade.
+7. **Single replica first** — prove the pglogical streaming works before adding multi-region topology.
+8. **Dashboard SSR on Workers** — same stack as Miiglu dashboard, low latency.
+9. **Snapshot-based branching over pglogical** — Each branch is an independent container provisioned from a WAL-G backup snapshot. Not thin clones or streaming replicas. Simpler to build, fully isolated, no shared-storage complexity. Acceptable trade-off: branch creation takes as long as a backup-push (~seconds), not instant.
