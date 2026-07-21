@@ -1,6 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import { createDb, eq, databases, credits } from '../../db';
 import type { Env, Region, ProvisionRequest } from '../types';
+import { getSandboxNamespace } from '../helpers';
 
 export class PodgresDO extends DurableObject<Env> {
 	async fetch(request: Request): Promise<Response> {
@@ -36,7 +37,6 @@ export class PodgresDO extends DurableObject<Env> {
 		const dbId = crypto.randomUUID();
 		await db.insert(databases).values({ id: dbId, clientId, region, tier, status: 'provisioning' });
 
-		// Provision in background (builder pattern). Client polls /status.
 		this.ctx.waitUntil(this.provisionSandbox(dbId, clientId, region, tier));
 
 		return Response.json({ id: dbId, clientId, region, status: 'provisioning' });
@@ -46,10 +46,10 @@ export class PodgresDO extends DurableObject<Env> {
 		const db = createDb(this.env.DB);
 
 		try {
-			const sandboxId = this.env.PODGRES_SANDBOX.idFromName(clientId);
-			const sandboxStub = this.env.PODGRES_SANDBOX.get(sandboxId);
+			const ns = getSandboxNamespace(this.env, tier);
+			const sandboxId = ns.idFromName(clientId);
+			const sandboxStub = ns.get(sandboxId);
 
-			// Start background provisioning (returns immediately with {status: 'provisioning'})
 			const res = await sandboxStub.fetch('http://do/provision', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
@@ -58,7 +58,6 @@ export class PodgresDO extends DurableObject<Env> {
 
 			if (!res.ok) throw new Error(`Provision start failed: ${res.status} ${await res.text()}`);
 
-			// Poll for completion (background provisioning runs in waitUntil)
 			let info: { connectionString: string; hostname: string; user: string; password: string } | null = null;
 			for (let attempt = 1; attempt <= 120; attempt++) {
 				await new Promise((r) => setTimeout(r, 5000));
@@ -91,7 +90,7 @@ export class PodgresDO extends DurableObject<Env> {
 				totalSpent: 0,
 			});
 
-			console.log(`[PodgresDO] Successfully provisioned ${clientId}`, JSON.stringify(info));
+			console.log(`[PodgresDO] Successfully provisioned ${clientId} tier=${tier}`, JSON.stringify(info));
 		} catch (err: any) {
 			console.error(`[PodgresDO] Provisioning failed for ${clientId}:`, err.message);
 			await db.update(databases).set({ status: 'failed' }).where(eq(databases.id, dbId));
@@ -119,8 +118,9 @@ export class PodgresDO extends DurableObject<Env> {
 		if (row.length === 0) return new Response('Not found', { status: 404 });
 
 		try {
-			const sandboxId = this.env.PODGRES_SANDBOX.idFromName(clientId);
-			const sandboxStub = this.env.PODGRES_SANDBOX.get(sandboxId);
+			const ns = getSandboxNamespace(this.env, row[0].tier || 'free');
+			const sandboxId = ns.idFromName(clientId);
+			const sandboxStub = ns.get(sandboxId);
 			await sandboxStub.fetch('http://do/destroy', { method: 'POST' });
 		} catch {
 			// Best-effort

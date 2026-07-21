@@ -1,6 +1,8 @@
 import { Hono } from 'hono';
+import { getSandbox } from '@cloudflare/sandbox';
 import { createDb, databases, desc, eq, ne } from '../../db';
 import type { Env } from '../types';
+import { getSandboxNamespace, getSandboxStub } from '../helpers';
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -52,19 +54,25 @@ app.get('/databases/:clientId', async (c) => {
 });
 
 app.get('/databases/:clientId/debug', async (c) => {
-	const clientId = c.req.param('clientId');
-	const sandboxId = c.env.PODGRES_SANDBOX.idFromName(clientId);
-	const sandboxStub = c.env.PODGRES_SANDBOX.get(sandboxId);
-	const response = await sandboxStub.fetch('http://do/status');
-	return response as any;
+	try {
+		const clientId = c.req.param('clientId');
+		const { stub } = await getSandboxStub(c.env, clientId);
+		const response = await stub.fetch('http://do/status');
+		return response as any;
+	} catch (err: any) {
+		return c.json({ error: err.message }, 404);
+	}
 });
 
 app.post('/databases/:clientId/stop', async (c) => {
-	const clientId = c.req.param('clientId');
-	const sandboxId = c.env.PODGRES_SANDBOX.idFromName(clientId);
-	const sandboxStub = c.env.PODGRES_SANDBOX.get(sandboxId);
-	const response = await sandboxStub.fetch('http://do/stop', { method: 'POST' });
-	return response as any;
+	try {
+		const clientId = c.req.param('clientId');
+		const { stub } = await getSandboxStub(c.env, clientId);
+		const response = await stub.fetch('http://do/stop', { method: 'POST' });
+		return response as any;
+	} catch (err: any) {
+		return c.json({ error: err.message }, 404);
+	}
 });
 
 app.delete('/databases/:clientId', async (c) => {
@@ -75,23 +83,154 @@ app.delete('/databases/:clientId', async (c) => {
 	return response as any;
 });
 
+app.get('/databases/:clientId/metrics', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const period = c.req.query('period') || '1';
+
+		const [aeResp, r2Obj] = await Promise.all([
+			fetch(
+				`https://api.cloudflare.com/client/v4/accounts/${c.env.CF_ACCOUNT_ID}/analytics_engine/sql`,
+				{
+					method: 'POST',
+					headers: {
+						Authorization: `Bearer ${c.env.CLOUDFLARE_API_TOKEN}`,
+						'Content-Type': 'application/json',
+					},
+					body: `SELECT count() AS queries, avg(double1) AS avg_latency_ms, max(double1) AS max_latency_ms, min(double1) AS min_latency_ms, countIf(blob3 = 'error') AS errors, countIf(blob3 = 'read') AS reads, countIf(blob3 = 'write') AS writes, countIf(blob3 = 'multi') AS multi FROM podgres_metrics WHERE blob1 = '${clientId}' AND timestamp > now() - INTERVAL '${period}' HOUR`,
+				},
+			),
+			c.env.ARCHIVE.get(`clients/${clientId}/pg_stat_cache.json`),
+		]);
+
+		const aeBody: any = aeResp.ok ? await aeResp.json() : {};
+		const row = aeBody?.data?.[0] ?? aeBody?.result?.[0] ?? {};
+		let slowestQueries: any[] = [];
+		let cachedAt: number | null = null;
+		if (r2Obj) {
+			const cache: any = await r2Obj.json();
+			slowestQueries = cache.rows ?? [];
+			cachedAt = cache.collectedAt ?? null;
+		}
+
+		return c.json({
+			clientId,
+			period: `${period}h`,
+			queries: row.queries ?? 0,
+			avgLatencyMs: Math.round((row.avg_latency_ms ?? 0) * 100) / 100,
+			maxLatencyMs: Math.round((row.max_latency_ms ?? 0) * 100) / 100,
+			minLatencyMs: Math.round((row.min_latency_ms ?? 0) * 100) / 100,
+			errors: row.errors ?? 0,
+			reads: row.reads ?? 0,
+			writes: row.writes ?? 0,
+			multi: row.multi ?? 0,
+			slowestQueries,
+			cachedAt,
+		});
+	} catch (err: any) {
+		return c.json({ error: err.message }, 500);
+	}
+});
+
+app.get('/databases/:clientId/ws', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+
+		const db = createDb(c.env.DB);
+		const row = await db.select().from(databases).where(eq(databases.clientId, clientId)).limit(1);
+		if (row.length === 0) return c.json({ error: 'Not found' }, 404);
+		if (row[0].status !== 'active') return c.json({ error: `Database is ${row[0].status}` }, 400);
+
+		const ns = getSandboxNamespace(c.env, row[0].tier || 'free') as any;
+		const stub = ns.get(ns.idFromName(clientId));
+
+		// 1. Validate auth + ensure bridge is running
+		const authHeaders: Record<string, string> = {};
+		const auth = c.req.header('Authorization');
+		if (auth) authHeaders['Authorization'] = auth;
+		const prepResp = await stub.fetch('http://do/prepare-ws', { headers: authHeaders });
+		if (!prepResp.ok) return prepResp as any;
+
+		// 2. Call wsConnect through getSandbox() proxy (required by SDK)
+		const sandbox = getSandbox(ns, clientId);
+		return sandbox.wsConnect(c.req.raw, 5434) as unknown as Response;
+	} catch (err: any) {
+		return c.json({ error: err.message }, 500);
+	}
+});
+
 app.post('/databases/:clientId/query', async (c) => {
-	const clientId = c.req.param('clientId');
-	const { sql, params } = await c.req.json();
-	if (!sql) return c.json({ error: 'sql is required' }, 400);
+	try {
+		const clientId = c.req.param('clientId');
+		const { sql, params } = await c.req.json();
+		if (!sql) return c.json({ error: 'sql is required' }, 400);
 
-	const db = createDb(c.env.DB);
-	const row = await db.select().from(databases).where(eq(databases.clientId, clientId)).limit(1);
-	if (row.length === 0) return c.json({ error: 'Not found' }, 404);
-	if (row[0].status !== 'active') return c.json({ error: `Database is ${row[0].status}` }, 400);
+		const db = createDb(c.env.DB);
+		const row = await db.select().from(databases).where(eq(databases.clientId, clientId)).limit(1);
+		if (row.length === 0) return c.json({ error: 'Not found' }, 404);
+		if (row[0].status !== 'active') return c.json({ error: `Database is ${row[0].status}` }, 400);
 
-	const sandboxId = c.env.PODGRES_SANDBOX.idFromName(clientId);
-	const sandboxStub = c.env.PODGRES_SANDBOX.get(sandboxId);
-	const response = await sandboxStub.fetch('http://do/query', {
-		method: 'POST',
-		body: JSON.stringify({ sql, params }),
-	});
-	return response as any;
+		const { stub } = await getSandboxStub(c.env, clientId);
+		const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+		const auth = c.req.header('Authorization');
+		if (auth) headers['Authorization'] = auth;
+		const response = await stub.fetch('http://do/query', {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ sql, params }),
+		});
+		return response as any;
+	} catch (err: any) {
+		return c.json({ error: err.message }, 404);
+	}
+});
+
+app.post('/databases/:clientId/api-keys', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const { name } = await c.req.json();
+		const { stub } = await getSandboxStub(c.env, clientId);
+		const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+		const auth = c.req.header('Authorization');
+		if (auth) headers['Authorization'] = auth;
+		const response = await stub.fetch('http://do/api-keys', {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ name: name || 'default' }),
+		});
+		return response as any;
+	} catch (err: any) {
+		return c.json({ error: err.message }, 404);
+	}
+});
+
+app.get('/databases/:clientId/api-keys', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const { stub } = await getSandboxStub(c.env, clientId);
+		const headers: Record<string, string> = {};
+		const auth = c.req.header('Authorization');
+		if (auth) headers['Authorization'] = auth;
+		const response = await stub.fetch('http://do/api-keys', { headers });
+		return response as any;
+	} catch (err: any) {
+		return c.json({ error: err.message }, 404);
+	}
+});
+
+app.delete('/databases/:clientId/api-keys/:keyId', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const keyId = c.req.param('keyId');
+		const { stub } = await getSandboxStub(c.env, clientId);
+		const headers: Record<string, string> = {};
+		const auth = c.req.header('Authorization');
+		if (auth) headers['Authorization'] = auth;
+		const response = await stub.fetch(`http://do/api-keys/${keyId}`, { method: 'DELETE', headers });
+		return response as any;
+	} catch (err: any) {
+		return c.json({ error: err.message }, 404);
+	}
 });
 
 export default app;

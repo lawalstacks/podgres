@@ -5,14 +5,28 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/jackc/pgx/v5"
 )
 
+var upgrader = websocket.Upgrader{
+	CheckOrigin: func(r *http.Request) bool { return true },
+}
+
 func main() {
+	wsMode := flag.Bool("ws", false, "Run in WebSocket daemon mode")
+	wsPort := flag.Int("ws-port", 5434, "WebSocket listen port")
+
 	sql := flag.String("sql", "", "SQL to execute")
 	paramsJSON := flag.String("params", "[]", "JSON array of parameters")
 	file := flag.String("file", "", "Path to JSON file with {sql, params} (overrides -sql and -params)")
@@ -20,8 +34,16 @@ func main() {
 	host := flag.String("host", "127.0.0.1", "Host")
 	port := flag.String("port", "5433", "Port")
 	user := flag.String("user", "postgres", "User")
+	pass := flag.String("pass", "", "Database password")
+	apiKey := flag.String("api-key", "", "Expected API key (validated from Authorization header)")
+	idleTimeout := flag.Int("idle-timeout", 300, "Idle ws connection timeout in seconds")
 	timeoutSec := flag.Int("timeout", 30, "Query timeout in seconds")
 	flag.Parse()
+
+	if *wsMode {
+		runWS(*wsPort, *host, *port, *user, *db, *pass, *apiKey, *idleTimeout)
+		return
+	}
 
 	if *file != "" {
 		data, err := os.ReadFile(*file)
@@ -53,9 +75,16 @@ func main() {
 	}
 
 	connStr := fmt.Sprintf(
-		"postgres://%s@%s:%s/%s?sslmode=disable&connect_timeout=5",
-		*user, *host, *port, *db,
+		"postgres://%s:%s@%s:%s/%s?sslmode=disable&connect_timeout=5",
+		*user, *pass, *host, *port, *db,
 	)
+
+	if *pass == "" {
+		connStr = fmt.Sprintf(
+			"postgres://%s@%s:%s/%s?sslmode=disable&connect_timeout=5",
+			*user, *host, *port, *db,
+		)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(*timeoutSec)*time.Second)
 	defer cancel()
@@ -74,6 +103,99 @@ func main() {
 		execMulti(ctx, conn, query)
 	} else {
 		execSingle(ctx, conn, query, params)
+	}
+}
+
+func runWS(wsPort int, dbHost, dbPort, dbUser, dbName, dbPass, apiKey string, idleTimeout int) {
+	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if apiKey != "" {
+			auth := r.Header.Get("Authorization")
+			if !strings.HasPrefix(auth, "Bearer ") || auth[len("Bearer "):] != apiKey {
+				log.Printf("api key validation failed")
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+		}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			log.Printf("upgrade error: %v", err)
+			return
+		}
+		go bridgeWS(conn, dbHost, dbPort, dbUser, dbName, dbPass, idleTimeout)
+	})
+
+	addr := fmt.Sprintf(":%d", wsPort)
+	log.Printf("sql-bridge ws mode listening on %s (backend=%s:%s user=%s db=%s)", addr, dbHost, dbPort, dbUser, dbName)
+
+	srv := &http.Server{Addr: addr}
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Printf("serve error: %v", err)
+		}
+	}()
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	<-sig
+	log.Println("shutting down ws bridge")
+	srv.Shutdown(context.Background())
+}
+
+func bridgeWS(ws *websocket.Conn, dbHost, dbPort, dbUser, dbName, dbPass string, idleTimeout int) {
+	defer ws.Close()
+
+	addr := net.JoinHostPort(dbHost, dbPort)
+	tcpConn, err := net.DialTimeout("tcp", addr, 10*time.Second)
+	if err != nil {
+		log.Printf("tcp dial %s: %v", addr, err)
+		msg := websocket.FormatCloseMessage(websocket.CloseInternalServerErr, "connect failed")
+		ws.WriteMessage(websocket.CloseMessage, msg)
+		return
+	}
+	defer tcpConn.Close()
+
+	if idleTimeout > 0 {
+		deadline := time.Now().Add(time.Duration(idleTimeout) * time.Second)
+		tcpConn.SetDeadline(deadline)
+	}
+
+	errChan := make(chan error, 2)
+
+	go func() {
+		for {
+			_, msg, err := ws.ReadMessage()
+			if err != nil {
+				errChan <- err
+				return
+			}
+			if _, err := tcpConn.Write(msg); err != nil {
+				errChan <- err
+				return
+			}
+		}
+	}()
+
+	go func() {
+		buf := make([]byte, 32768)
+		for {
+			n, err := tcpConn.Read(buf)
+			if err != nil {
+				errChan <- err
+				return
+			}
+			if err := ws.WriteMessage(websocket.BinaryMessage, buf[:n]); err != nil {
+				errChan <- err
+				return
+			}
+		}
+	}()
+
+	err = <-errChan
+	if err != nil && err != io.EOF {
+		if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
+			return
+		}
+		log.Printf("bridge error: %v", err)
 	}
 }
 
@@ -111,9 +233,27 @@ func execSingle(ctx context.Context, conn *pgx.Conn, sql string, params []any) {
 		}
 	} else {
 		defer rows.Close()
-		fieldNames := make([]string, len(fields))
+
+		type fieldInfo struct {
+			Name                 string `json:"name"`
+			TableOID             uint32 `json:"tableOID"`
+			TableAttributeNumber int16  `json:"tableAttributeNumber"`
+			DataTypeOID          uint32 `json:"dataTypeOID"`
+			DataTypeSize         int16  `json:"dataTypeSize"`
+			TypeModifier         int32  `json:"typeModifier"`
+			Format               int16  `json:"format"`
+		}
+		fieldInfos := make([]fieldInfo, len(fields))
 		for i, fd := range fields {
-			fieldNames[i] = string(fd.Name)
+			fieldInfos[i] = fieldInfo{
+				Name:                 string(fd.Name),
+				TableOID:             fd.TableOID,
+				TableAttributeNumber: int16(fd.TableAttributeNumber),
+				DataTypeOID:          fd.DataTypeOID,
+				DataTypeSize:         fd.DataTypeSize,
+				TypeModifier:         fd.TypeModifier,
+				Format:               fd.Format,
+			}
 		}
 
 		var allRows []map[string]any
@@ -124,14 +264,14 @@ func execSingle(ctx context.Context, conn *pgx.Conn, sql string, params []any) {
 			}
 			row := make(map[string]any, len(fields))
 			for i, v := range values {
-				row[fieldNames[i]] = v
+				row[fieldInfos[i].Name] = v
 			}
 			allRows = append(allRows, row)
 		}
 
 		out["rows"] = allRows
 		out["rowCount"] = len(allRows)
-		out["fields"] = fieldNames
+		out["fields"] = fieldInfos
 	}
 
 	enc := json.NewEncoder(os.Stdout)
