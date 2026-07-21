@@ -6,6 +6,7 @@
 	"compatibility_flags": [
 		"nodejs_compat"
 	],
+	"workers_dev": true,
 	"containers": [
 		{
 			"name": "postgres-free",
@@ -100,6 +101,12 @@
 			"bucket_name": "podgres-archive",
 		},
 	],
+	"analytics_engine_datasets": [
+		{
+			"binding": "METRICS",
+			"dataset": "podgres_metrics",
+		},
+	],
 	"d1_databases": [
 		{
 			"binding": "DB",
@@ -113,6 +120,21 @@
 		"SANDBOX_INSTANCE_TIMEOUT_MS": "180000",
 		"SANDBOX_PORT_TIMEOUT_MS": "180000",
 		"SANDBOX_TRANSPORT": "rpc",
+	},
+	"queues": {
+		"producers": [
+			{
+				"queue": "podgres-pg-stat-refresh",
+				"binding": "PG_STAT_QUEUE"
+			}
+		],
+		"consumers": [
+			{
+				"queue": "podgres-pg-stat-refresh",
+				"max_batch_size": 10,
+				"max_batch_timeout": 5
+			}
+		]
 	},
 	"observability": {
 		"enabled": true,

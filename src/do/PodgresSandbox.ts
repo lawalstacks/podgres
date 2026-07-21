@@ -2,6 +2,9 @@ import { Sandbox } from '@cloudflare/sandbox';
 import type { DurableObjectState } from '@cloudflare/workers-types';
 import type { Env, Region, Tier } from '../types';
 import { TIERS } from '../types';
+import { classifyQuery, writeQueryMetric } from '../metrics';
+
+const WS_BRIDGE_PORT = 5434;
 
 const PGDATA = '/var/lib/postgresql/data';
 const PG_PORT = 5433;
@@ -122,6 +125,7 @@ function generatePostgresConf(clientId: string, cfg: TunedConfig): string {
 		'pg_stat_statements.max = 10000',
 		'pg_stat_statements.track = top',
 		'pg_stat_statements.track_planning = on',
+		"recovery_target_action = promote",
 	].join('\n');
 }
 
@@ -187,6 +191,26 @@ export class PodgresSandboxBase extends Sandbox {
 				return await this.handleDeleteApiKey(request, keyId);
 			}
 
+			if (url.pathname === '/metrics' && request.method === 'GET') {
+				const authErr = await this.validateRequestKey(request);
+				if (authErr) return authErr;
+				return await this.handleMetrics();
+			}
+
+			if (url.pathname === '/refresh-pg-stat' && request.method === 'POST') {
+				const { db } = await request.json() as { db: string };
+				const result = await this.doState.storage.get<any>('provision_result');
+				if (!result) return Response.json({ error: 'Not provisioned' }, { status: 400 });
+				await this.refreshPgStatStatements(result.clientId as string, db);
+				return Response.json({ ok: true });
+			}
+
+			if (url.pathname === '/prepare-ws') {
+				const authErr = await this.validateRequestKey(request);
+				if (authErr) return authErr;
+				return await this.handlePrepareWS(request);
+			}
+
 			if (url.pathname === '/health') {
 				const info = await this.doState.storage.get<any>('provision_result');
 				return Response.json({ status: info ? 'healthy' : 'starting' });
@@ -198,14 +222,19 @@ export class PodgresSandboxBase extends Sandbox {
 		}
 	}
 
-	private async createQueryUser(): Promise<{ user: string; password: string }> {
+	private async createQueryUser(password: string): Promise<{ user: string; password: string }> {
 		const user = 'podgres';
-		const pass = crypto.randomUUID().replace(/-/g, '').slice(0, 16);
-		const sql = `CREATE USER ${user} WITH PASSWORD '${pass}';\nCREATE DATABASE ${user} OWNER ${user};\nGRANT ALL PRIVILEGES ON DATABASE ${user} TO ${user};\n`;
+		const sql = `CREATE USER ${user} WITH SUPERUSER PASSWORD '${password}';\nCREATE DATABASE ${user} OWNER ${user};\nGRANT ALL PRIVILEGES ON DATABASE ${user} TO ${user};\n`;
 		await this.writeFile('/tmp/init.sql', sql);
 		await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -f /tmp/init.sql"`);
-		await this.writeFile('/etc/pgbouncer/userlist.txt', `"${user}" "${pass}"`);
-		return { user, password: pass };
+		await this.writeFile('/etc/pgbouncer/userlist.txt', `"${user}" "${password}"`);
+		return { user, password };
+	}
+
+	private generateRandomPassword(): string {
+		const bytes = new Uint8Array(24);
+		crypto.getRandomValues(bytes);
+		return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 	}
 
 	private async setupWalGEnv(clientId: string): Promise<void> {
@@ -270,8 +299,15 @@ exec /usr/local/bin/wal-g "$@"
 			}
 
 			let backupError: string | null = null;
+
+			const bytes = new Uint8Array(32);
+			crypto.getRandomValues(bytes);
+			const base64 = btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+			const initialKey = `pod_v1_${base64}`;
+			const dbPassword = this.generateRandomPassword();
+
 			if (!hasBackup) {
-				await this.createQueryUser();
+				await this.createQueryUser(dbPassword);
 				await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements;'"`);
 				await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d template1 -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements;'"`);
 				const bp = await this.exec(
@@ -292,24 +328,20 @@ exec /usr/local/bin/wal-g "$@"
 				}
 			}
 
-			const bd = await this.exec('pgbouncer -d /etc/pgbouncer/pgbouncer.ini 2>/tmp/bouncer.log; echo EXIT=$?');
-			console.log(`[PodgresSandbox] pgbouncer exit=${bd.exitCode} stdout=${bd.stdout} stderr=${bd.stderr}`);
+			await this.exec('id -u pgbouncer &>/dev/null || useradd -r -s /bin/false pgbouncer');
+			await this.exec('rm -f /tmp/.s.PGSQL.5432 /tmp/.s.PGSQL.5432.lock');
+			const bd = await this.exec('pgbouncer -d /etc/pgbouncer/pgbouncer.ini 2>/tmp/bouncer.log');
 			if (bd.exitCode !== 0) {
 				const bLog = await this.exec('cat /tmp/bouncer.log');
-				throw new Error(`pgbouncer failed: ${bLog.stdout || bd.stderr}`);
+				throw new Error(`pgbouncer failed (exit=${bd.exitCode}): ${bLog.stdout || bd.stderr}`);
 			}
 			for (let i = 0; i < 10; i++) {
-				const ready = await this.exec(`ss -tlnp | grep -q ':5432 ' && echo ready || echo waiting`);
+				const ready = await this.exec('test -f /tmp/pgbouncer.pid && echo ready || echo waiting');
 				if (ready.stdout.trim() === 'ready') break;
 				await new Promise((r) => setTimeout(r, 1000));
 			}
 
 			const user = 'podgres';
-
-			const bytes = new Uint8Array(32);
-			crypto.getRandomValues(bytes);
-			const base64 = btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-			const initialKey = `pod_v1_${base64}`;
 			const initialKeyHash = await sha256Hex(initialKey);
 			const initialKeyId = `k_${initialKeyHash.slice(0, 8)}`;
 			const storedKeys: Record<string, ApiKeyEntry> = {};
@@ -322,6 +354,7 @@ exec /usr/local/bin/wal-g "$@"
 				tier: this.tier,
 				status: 'active',
 				apiKey: initialKey,
+				dbPassword,
 				user,
 				type: 'http-query',
 				note: 'Save this API key — it will not be shown again.',
@@ -330,6 +363,10 @@ exec /usr/local/bin/wal-g "$@"
 
 			await this.doState.storage.put('provision_result', result);
 			console.log(`[PodgresSandbox] Provisioned ${clientId} (tier=${this.tier})`);
+
+			this.doState.waitUntil(this.ensureWSBridge(clientId).catch((e) =>
+				console.error(`[PodgresSandbox] ws bridge start failed: ${e.message}`),
+			));
 		} catch (err: any) {
 			console.error(`[PodgresSandbox] Provisioning failed for ${clientId}:`, err.message);
 			await this.doState.storage.put('provision_result', { status: 'failed', error: err.message });
@@ -366,11 +403,20 @@ exec /usr/local/bin/wal-g "$@"
 		await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements;'"`);
 		await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d template1 -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements;'"`);
 
-		const bd = await this.exec('pgbouncer -d /etc/pgbouncer/pgbouncer.ini 2>/tmp/bouncer.log; echo EXIT=$?');
+		const result = await this.doState.storage.get<any>('provision_result');
+		await this.writeFile('/etc/pgbouncer/userlist.txt', `"${result?.user || 'podgres'}" "${this.getDbPassword(result)}"`);
+
+		await this.exec('id -u pgbouncer &>/dev/null || useradd -r -s /bin/false pgbouncer');
+		await this.exec('rm -f /tmp/.s.PGSQL.5432 /tmp/.s.PGSQL.5432.lock');
+		const bd = await this.exec('pgbouncer -d /etc/pgbouncer/pgbouncer.ini 2>/tmp/bouncer.log');
 		if (bd.exitCode !== 0) {
 			const bLog = await this.exec('cat /tmp/bouncer.log');
-			console.error(`[PodgresSandbox] pgbouncer restore failed: ${bLog.stdout || bd.stderr}`);
+			console.error(`[PodgresSandbox] pgbouncer restore failed (exit=${bd.exitCode}): ${bLog.stdout || bd.stderr}`);
 		}
+
+		await this.ensureWSBridge(clientId).catch((e) =>
+			console.error(`[PodgresSandbox] ws bridge restore failed: ${e.message}`),
+		);
 
 		console.log(`[PodgresSandbox] Postgres restored from backup (tier=${this.tier})`);
 	}
@@ -429,6 +475,73 @@ exec /usr/local/bin/wal-g "$@"
 		return Response.json({ status: 'deleted', keyId });
 	}
 
+	private async refreshPgStatStatements(clientId: string, db: string): Promise<void> {
+		try {
+			const file = JSON.stringify({ sql: "SELECT queryid, query, calls, round(mean_exec_time::numeric, 2) AS mean_ms, round(total_exec_time::numeric, 2) AS total_ms, rows, round(shared_blks_hit::numeric / nullif(shared_blks_hit + shared_blks_read, 0) * 100, 1) AS cache_hit_pct, round(min_exec_time::numeric, 2) AS min_ms, round(max_exec_time::numeric, 2) AS max_ms FROM pg_stat_statements ORDER BY mean_exec_time DESC LIMIT 25", params: [] });
+			const path = '/tmp/pg_stat_metrics.json';
+			await this.writeFile(path, file);
+			const res = await this.exec(`/usr/local/bin/sql-bridge -file ${path} -db ${db} -timeout 10`);
+			if (res.exitCode !== 0) return;
+			const data = JSON.parse(res.stdout.trim());
+			const env = this.env as Env;
+			await env.ARCHIVE.put(`clients/${clientId}/pg_stat_cache.json`, JSON.stringify({ rows: data.rows ?? [], collectedAt: Date.now() }));
+		} catch {
+			// best-effort
+		}
+	}
+
+	private getDbPassword(result: any): string {
+		return result.dbPassword || result.apiKey || '';
+	}
+
+	private async handlePrepareWS(request: Request): Promise<Response> {
+		const result = await this.doState.storage.get<any>('provision_result');
+		if (!result) return Response.json({ error: 'Not provisioned' }, { status: 400 });
+
+		const clientId = result.clientId as string;
+		await this.ensurePostgres(clientId);
+
+		// Ensure PgBouncer is running (it may not survive container sleep)
+		const pgbCheck = await this.exec('test -f /tmp/pgbouncer.pid && kill -0 $(cat /tmp/pgbouncer.pid) 2>/dev/null && echo ready || echo not_ready');
+		if (pgbCheck.stdout.trim() !== 'ready') {
+			await this.writeFile('/etc/pgbouncer/userlist.txt', `"${result.user || 'podgres'}" "${this.getDbPassword(result)}"`);
+			await this.exec('id -u pgbouncer &>/dev/null || useradd -r -s /bin/false pgbouncer');
+			await this.exec('rm -f /tmp/.s.PGSQL.5432 /tmp/.s.PGSQL.5432.lock');
+			const bd = await this.exec('pgbouncer -d /etc/pgbouncer/pgbouncer.ini 2>/tmp/bouncer.log');
+			if (bd.exitCode !== 0) {
+				const bLog = await this.exec('cat /tmp/bouncer.log');
+				throw new Error(`pgbouncer restart failed (exit=${bd.exitCode}): ${bLog.stdout || bd.stderr}`);
+			}
+		}
+
+		await this.ensureWSBridge(clientId);
+
+		return Response.json({ ok: true });
+	}
+
+	private async ensureWSBridge(clientId: string): Promise<void> {
+		const bridgeProcId = await this.doState.storage.get<string>('ws_bridge_proc_id');
+		if (bridgeProcId) {
+			const processes = await this.listProcesses();
+			const alive = processes.some((p) => p.id === bridgeProcId);
+			if (alive) return;
+		}
+
+		const result = await this.doState.storage.get<any>('provision_result');
+		const apiKey = result?.apiKey || result?.provisionPass || '';
+
+		const dbPass = this.getDbPassword(result);
+		const proc = await this.startProcess(
+			`/usr/local/bin/sql-bridge --ws --ws-port ${WS_BRIDGE_PORT} --host 127.0.0.1 --port 5433 --user podgres --db podgres --pass '${dbPass}' --api-key '${apiKey}' --idle-timeout 300`,
+			{
+				autoCleanup: true,
+			},
+		);
+
+		await proc.waitForPort(WS_BRIDGE_PORT, { mode: 'tcp', timeout: 10000 });
+		await this.doState.storage.put('ws_bridge_proc_id', proc.id);
+	}
+
 	private async handleQuery(request: Request): Promise<Response> {
 		const result = await this.doState.storage.get<any>('provision_result');
 		if (!result) return Response.json({ error: 'Not provisioned' }, { status: 400 });
@@ -440,21 +553,47 @@ exec /usr/local/bin/wal-g "$@"
 		if (!sql) return Response.json({ error: 'sql is required' }, { status: 400 });
 
 		const db = result.user || 'podgres';
+		const queryType = classifyQuery(sql);
 
+		let bridgeStart = 0;
 		try {
 			const queryFile = JSON.stringify({ sql, params: params ?? [] });
 			await this.writeFile('/tmp/podgres_query.json', queryFile);
 
+			bridgeStart = performance.now();
 			const res = await this.exec(`/usr/local/bin/sql-bridge -file /tmp/podgres_query.json -db ${db} -timeout 30`);
+			const durationMs = Math.round(performance.now() - bridgeStart);
+
 			if (res.exitCode !== 0) {
+				writeQueryMetric(this.env as any, clientId, this.tier, 'error', durationMs, 0);
 				return Response.json({ error: res.stderr || 'Query failed' }, { status: 400 });
 			}
 
 			const parsed = JSON.parse(res.stdout.trim());
+			const rowCount = parsed.rowCount ?? parsed.rows?.length ?? 0;
+			writeQueryMetric(this.env as any, clientId, this.tier, queryType, durationMs, rowCount);
+
+			this.doState.waitUntil(
+				(this.env as Env).PG_STAT_QUEUE.send({ clientId, db, tier: this.tier })
+			);
+
 			return Response.json(parsed);
 		} catch (err: any) {
+			const durationMs = Math.round(performance.now() - bridgeStart);
+			writeQueryMetric(this.env as any, clientId, this.tier, 'error', durationMs, 0);
 			return Response.json({ error: err.message }, { status: 500 });
 		}
+	}
+
+	private async handleMetrics(): Promise<Response> {
+		const result = await this.doState.storage.get<any>('provision_result');
+		if (!result) return Response.json({ error: 'Not provisioned' }, { status: 400 });
+
+		const pgStatCache = await this.doState.storage.get<any>('pg_stat_cache');
+		return Response.json({
+			slowestQueries: pgStatCache?.rows ?? [],
+			collectedAt: pgStatCache?.collectedAt ?? null,
+		});
 	}
 
 	private async handleDestroy(): Promise<Response> {
@@ -465,6 +604,7 @@ exec /usr/local/bin/wal-g "$@"
 			}
 			await this.exec(`su - postgres -c "pg_ctl -D ${PGDATA} stop -m fast"`);
 			await this.exec('pkill -f pgbouncer 2>/dev/null || true');
+			await this.exec('pkill -f sql-bridge 2>/dev/null || true');
 		} catch {
 			// Best-effort
 		}

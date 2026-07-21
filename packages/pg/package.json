@@ -1,0 +1,44 @@
+{
+	"name": "@podgres/pg",
+	"version": "0.1.0",
+	"description": "Drop-in pg replacement for Podgres — WebSocket transport for Postgres at the edge",
+	"main": "./dist/index.js",
+	"module": "./dist/index.mjs",
+	"types": "./dist/index.d.ts",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.mjs",
+			"require": "./dist/index.js"
+		}
+	},
+	"files": ["dist"],
+	"scripts": {
+		"build": "sh build.sh",
+		"prepublishOnly": "npm run build"
+	},
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/miiglu/podgres.git"
+	},
+	"homepage": "https://podgres.dev",
+	"bugs": {
+		"url": "https://github.com/miiglu/podgres/issues"
+	},
+	"author": "Miiglu LTD",
+	"license": "MIT",
+	"keywords": ["postgres", "pg", "websocket", "cloudflare", "workers", "edge", "podgres", "drizzle", "orm"],
+	"dependencies": {
+		"ws": "^8.18.0"
+	},
+	"devDependencies": {
+		"pg": "^8.13.0",
+		"@types/pg": "^8.11.10",
+		"@types/ws": "^8.5.13",
+		"esbuild": "^0.25.0",
+		"typescript": "^5.8.0"
+	},
+	"engines": {
+		"node": ">=18.0.0"
+	}
+}

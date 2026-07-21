@@ -1,4 +1,4 @@
-import type { DurableObjectNamespace, D1Database, R2Bucket } from '@cloudflare/workers-types';
+import type { AnalyticsEngineDataset, DurableObjectNamespace, D1Database, R2Bucket, Queue } from '@cloudflare/workers-types';
 
 export type Tier = 'free' | 'starter' | 'pro' | 'business' | 'enterprise';
 
@@ -13,6 +13,7 @@ export const TIERS: Record<Tier, { instanceType: string; vcpu: number; ramMB: nu
 export interface Env {
 	DB: D1Database;
 	ARCHIVE: R2Bucket;
+	METRICS: AnalyticsEngineDataset;
 	PODGRES_DO: DurableObjectNamespace;
 	PODGRES_SANDBOX: DurableObjectNamespace;
 	PODGRES_SANDBOX_FREE: DurableObjectNamespace;
@@ -26,6 +27,7 @@ export interface Env {
 	CLOUDFLARE_ZONE_ID: string;
 	R2_ACCESS_KEY_ID: string;
 	R2_SECRET_ACCESS_KEY: string;
+	PG_STAT_QUEUE: Queue;
 }
 
 export type Region = 'weur' | 'enam' | 'apac' | 'oc' | 'afr' | 'me' | 'sam';

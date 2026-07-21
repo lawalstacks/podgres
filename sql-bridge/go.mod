@@ -2,7 +2,10 @@ module github.com/miiglu/podgres/sql-bridge
 
 go 1.23
 
-require github.com/jackc/pgx/v5 v5.7.4
+require (
+	github.com/gorilla/websocket v1.5.3
+	github.com/jackc/pgx/v5 v5.7.4
+)
 
 require (
 	github.com/jackc/pgpassfile v1.0.0 // indirect

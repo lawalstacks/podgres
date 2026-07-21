@@ -1,8 +1,13 @@
+FROM golang:1.23 AS builder
+WORKDIR /build
+COPY sql-bridge/ .
+RUN CGO_ENABLED=0 go build -o sql-bridge -ldflags="-s -w" .
+
 FROM docker.io/cloudflare/sandbox:0.12.1-python
 
 USER root
 
-COPY sql-bridge/sql-bridge /usr/local/bin/sql-bridge
+COPY --from=builder /build/sql-bridge /usr/local/bin/sql-bridge
 
 # Install PostgreSQL 16 from official apt repo
 RUN apt-get update && apt-get install -y curl gnupg lsb-release login \
@@ -37,6 +42,6 @@ RUN curl -fsSL https://github.com/wal-g/wal-g/releases/download/v3.0.8/wal-g-pg-
 
 COPY pgbouncer.ini /etc/pgbouncer/pgbouncer.ini
 
-EXPOSE 5432 5433
+EXPOSE 5432 5433 5434
 
 CMD ["sleep", "infinity"]

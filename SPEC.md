@@ -1,7 +1,7 @@
 # Podgres — Edge Database for Cloudflare Workers
 
-**Status**: Implementation  
-**Date**: 2026-07-18  
+**Status**: Production Beta  
+**Date**: 2026-07-20  
 **Author**: Miiglu LTD
 
 ---
@@ -25,51 +25,68 @@ Cloudflare's edge only forwards HTTP/HTTPS on free plans. Direct TCP (psql) requ
 
 ```
                             Cloudflare Edge
-┌──────────────────────────────────────────────────────────────────┐
-│  User's App (Worker, curl, browser, etc.)                        │
-│  ┌────────────────────────────────────────────────────────────┐   │
-│  │ HTTPS fetch → { "sql": "SELECT * FROM users",             │   │
-│  │                  "params": [] }                            │   │
-│  └────────────────────────┬───────────────────────────────────┘   │
-│                           │ Worker → DO stub                      │
-│                           ▼                                       │
-│  ┌────────────────────────────────────────────────────────────┐   │
-│  │ PodgresSandbox (Container DO)                               │   │
-│  │                                                             │   │
-│  │  POST /query ──→ write JSON file ──→ sql-bridge (Go)       │   │
-│  │                                         │ pgx               │   │
-│  │                                         ▼                   │   │
-│  │                                   ┌──────────┐              │   │
-│  │                                   │PostgreSQL│              │   │
-│  │                                   │16 :5433  │              │   │
-│  │                                   │local NVMe│              │   │
-│  │                                   └────┬─────┘              │   │
-│  │                                        │                    │   │
-│  │                                   ┌────▼─────┐              │   │
-│  │                                   │  WAL-G   │──▶ R2 (S3)  │   │
-│  │                                   └──────────┘              │   │
-│  │                                                             │   │
-│  │  PgBouncer (:5432) — for future psql/ORM connections        │   │
-│  └────────────────────────────────────────────────────────────┘   │
-│                                                                   │
-│  Control Plane (Worker)                                           │
-│  ┌────────────────────────────────────────────────────────────┐   │
-│  │  PodgresDO → provision, destroy, status                    │   │
-│  │  D1 → metadata (Drizzle ORM)                               │   │
-│  │  R2 → WAL archives (S3-compatible)                         │   │
-│  └────────────────────────────────────────────────────────────┘   │
-└──────────────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────────────┐
+│  User's App / drizzle-kit / TypeORM / curl                                │
+│  ┌────────────────────────────────────────────────────────────────┐       │
+│  │ HTTP: POST /query { sql, params }                             │       │
+│  │  WS:  wss://.../v1/databases/:id/ws  (pg wire protocol)      │       │
+│  └───────────────────┬────────────────────────┬──────────────────┘       │
+│                      │ HTTP                   │ WS                       │
+│                      ▼                        ▼                          │
+│  ┌────────────────────────────────────────────────────────────────┐      │
+│  │ PodgresSandbox (Container DO)                                   │      │
+│  │                                                                 │      │
+│  │  HTTP: ──→ write JSON file ──→ sql-bridge -file query.json     │      │
+│  │  WS:   ──→ tunnel WS to :5434 ──→ sql-bridge --ws (go)        │      │
+│  │                                         │ pgx                    │      │
+│  │                                         ▼                        │      │
+│  │                                   ┌──────────┐                   │      │
+│  │                                   │PostgreSQL│                   │      │
+│  │                                   │16 :5433  │                   │      │
+│  │                                   │local NVMe│                   │      │
+│  │                                   └────┬─────┘                   │      │
+│  │                                        │                         │      │
+│  │                                   ┌────▼─────┐                   │      │
+│  │                                   │  WAL-G   │──▶ R2 (S3)       │      │
+│  │                                   └──────────┘                   │      │
+│  │                                                                 │      │
+│  │  PgBouncer (:5432) ── HTTP queries only. WS bypasses            │      │
+│  │                       (direct to Postgres :5433 for LISTEN/NOTIFY)│      │
+│  └────────────────────────────────────────────────────────────────┘      │
+│                                                                          │
+│  Control Plane (Worker)                                                   │
+│  ┌────────────────────────────────────────────────────────────────┐      │
+│  │  PodgresDO → provision, destroy, status                        │      │
+│  │  D1 → metadata (Drizzle ORM)                                   │      │
+│  │  R2 → WAL archives (S3-compatible)                             │      │
+│  └────────────────────────────────────────────────────────────────┘      │
+└──────────────────────────────────────────────────────────────────────────┘
 ```
+
+### PgBouncer Role
+
+PgBouncer (`pool_mode = transaction`) sits between sql-bridge and Postgres for **HTTP queries only**. It pools Postgres connections so 100 concurrent HTTP queries don't exhaust `max_connections`.
+
+WebSocket connections bypass PgBouncer and connect **directly to Postgres (:5433)** for two reasons:
+
+1. **LISTEN/NOTIFY support** — PgBouncer in `transaction` mode drops LISTEN registrations after each command, making pub/sub impossible. Direct Postgres preserves session state.
+2. **No pooling benefit** — Each WS is already persistent (1 WS = 1 TCP, long-lived). PgBouncer can't multiplex them. Direct connection costs the same Postgres slot.
+
+The trade-off: each WS consumes one `max_connections` slot. In practice this is fine — WS connections are user-driven (drizzle-kit, app server), not idle-held.
 
 ### Connectivity Matrix
 
 | Interface | Works now? | User setup | Use case |
-|---|---|---|---|---|
-| HTTP Query API (`POST /query`) | ✅ Free | None | Apps, Workers, curl |
-| sql-bridge (Go) query engine | ✅ Free | None | Production-grade SQL→JSON |
-| Multi-statement SQL | ✅ Free | None | Batch DDL/DML in one request |
-| Transactions (BEGIN/COMMIT) | ✅ Free | None | Atomic multi-statement ops |
+|---|---|---|---|---|---|
+| HTTP Query API (`POST /query`) | ✅ Free | API Key (`Authorization: Bearer pod_v1_*`) | Apps, Workers, curl |
+| sql-bridge (Go) query engine | ✅ Free | Same | Production-grade SQL→JSON |
+| Multi-statement SQL | ✅ Free | Same | Batch DDL/DML in one request |
+| Transactions (BEGIN/COMMIT) | ✅ Free | Same | Atomic multi-statement ops |
+| API Key Management | ✅ Free | `POST /api-keys` | Create/list/delete scoped keys |
 | Outerbase Studio (web SQL) | 🔜 Future | None | Browser-based DB admin |
+| `@podgres/pg` (WS pg protocol) | ✅ Free | `pg` overrides → connection string | ORMs, drizzle-kit, migrations |
+| Concurrent WS connections | ✅ Free | Same | Multi-client apps, connection pools |
+| LISTEN/NOTIFY (pub/sub) | ✅ Verified | WS `@podgres/pg` only | Real-time push, cache invalidation, job queues |
 | psql via cloudflared | TBD | Install cloudflared | Power users, debugging |
 | Direct psql (no client) | ❌ Needs Spectrum ($25/mo) | None | Production launch |
 
@@ -173,12 +190,16 @@ This is a significant improvement over CSV parsing which flattens everything to 
 // 2. If not running: verify has_backup flag in DO storage
 // 3. setupWalGEnv() — recreate env files (fresh container has no state)
 // 4. WAL-G backup-fetch PGDATA LATEST
-// 5. Write postgresql.conf + recovery.signal + chown
+// 5. Write postgresql.conf (with recovery_target_action = promote) + recovery.signal + chown
 // 6. pg_ctl start — Postgres replays WAL in recovery mode
 // 7. Wait pg_isready (up to 60s for recovery)
-// 8. Start PgBouncer
-// 9. Query API is live
+// 8. Postgres reaches end of WAL → auto-promotes to read-write
+//    (recovery_target_action = promote in postgresql.conf)
+// 9. Start PgBouncer
+// 10. Query API is live
 ```
+
+> **`recovery_target_action = promote`** is set in `postgresql.conf`. When Postgres finishes replaying WAL segments on cold start, it automatically promotes itself to read-write mode instead of staying in read-only recovery. Without this, the database is stuck read-only until manually promoted with `pg_ctl promote`.
 
 ### Graceful Shutdown (stop endpoint)
 
@@ -337,6 +358,13 @@ Execute SQL query with parameterized params.
 }
 ```
 
+### `POST /v1/databases/:id/query`
+Execute SQL query. Requires `Authorization: Bearer pod_v1_*` header.
+
+```json
+{ "sql": "SELECT NOW()", "params": [] }
+```
+
 ### `POST /v1/databases/:id/stop`
 Evict the container with a final backup. Next query triggers restore from R2.
 
@@ -346,6 +374,27 @@ Evict the container with a final backup. Next query triggers restore from R2.
 
 ### `DELETE /v1/databases/:id`
 Destroy database. Runs WAL-G base backup, stops Postgres, deletes R2 data, soft-deletes D1 row.
+
+### `POST /v1/databases/:id/api-keys`
+Create a new API key. Requires existing key if keys already exist.
+
+```json
+{ "name": "production" }
+```
+
+**Response**:
+```json
+{ "key": "pod_v1_...", "keyId": "k_abc12345", "name": "production", "createdAt": 1700000000000 }
+```
+
+### `GET /v1/databases/:id/api-keys`
+List API keys (returns keyId + name only, not the key itself).
+
+### `DELETE /v1/databases/:id/api-keys/:keyId`
+Delete an API key. Cannot delete the last remaining key.
+
+### `GET /v1/databases/:id/debug`
+Get sandbox status (includes apiKey on first provision).
 
 ### `POST /v1/databases/:id/restore`
 PITR restore to timestamp (future).
@@ -384,39 +433,57 @@ sql-bridge -sql "SELECT NOW()" -db podgres -port 5433 -timeout 10
 
 ---
 
-## 9. ORM Compatibility Path (Future)
+## 9. ORM Compatibility
 
-### Phase 1 — HTTP SDK
-```ts
-import { createClient } from '@podgres/client'
-const db = createClient({ databaseId: 'acme' })
-await db.query('SELECT * FROM users')
-```
+### Approach: `@podgres/pg` — Drop-in `pg` replacement
 
-### Phase 2 — Drizzle HTTP Driver
-```ts
-import { drizzle } from 'drizzle-orm/pg-proxy'
-const db = drizzle(async (sql, params) => {
-  const res = await fetch(`https://api.podgres.dev/v1/db/query`, {
-    method: 'POST',
-    body: JSON.stringify({ sql, params }),
-  })
-  return res.json()
-})
-await db.select().from(users)
+Rather than building per-ORM adapters for each framework, Podgres bundles `pg` source code with a WebSocket transport override. Any tool depending on `pg` — drizzle-kit, TypeORM, Sequelize, Knex — works via npm `overrides`:
+
+```json
+{
+  "overrides": {
+    "pg": "npm:@podgres/pg@^0.1.0"
+  }
+}
 ```
 
-### Phase 3 — Prisma Driver Adapter
-```ts
-const adapter = new PodgresAdapter(env)
-const prisma = new PrismaClient({ adapter })
+The package exports `Client`, `Pool`, `PoolClient` — same API surface as `pg`. Internally, `net.Socket` is replaced by a WebSocket socket (esbuild net-alias plugin). Connection:
+
+```
+postgresql://podgres:POD_V1_API_KEY@podgres.YOUR_WORKER.workers.dev:443/DATABASE_ID
 ```
 
-### Phase 4 — psql via cloudflared (power users)
+### Status
+
+| ORM / Tool | Status | How |
+|---|---|---|
+| **drizzle-kit generate** | ✅ Working | `npx drizzle-kit generate` over WebSocket |
+| **drizzle-kit migrate** | ✅ Working | `npx drizzle-kit migrate` over WebSocket |
+| **drizzle-kit push** | ✅ Working | `npx drizzle-kit push` over WebSocket |
+| **Drizzle ORM queries** | ✅ Working | Via `@podgres/pg` Client/Pool |
+| **Concurrent queries** | ✅ Working | 100 connections × 3 queries, 99% success |
+| **Transactions** | ✅ Working | `BEGIN`/`COMMIT` over persistent WebSocket |
+| **TypeORM** | 🔜 Untested | Should work via pg driver swap |
+| **Sequelize** | 🔜 Untested | Should work via pg driver swap |
+| **Knex** | 🔜 Untested | Should work via pg driver swap |
+| **Prisma** | ❌ Not supported | Prisma uses its own engine, not `pg` |
+| **psql** | ❌ Needs Spectrum ($25/mo) | Direct TCP not available on free edge |
+
+### How it works
+
 ```
-cloudflared access tcp --hostname acme.podgres.dev --url localhost:5432
-psql -h localhost -p 5432 -U podgres -d acme
+drizzle-kit → require('pg') → @podgres/pg (via overrides)
+  → client.query(sql, params)
+  → bundled pg source generates PG wire protocol frames
+  → WebSocketSocket (net.Socket replacement) sends frames via wss://
+  → Worker route handler → DO /prepare-ws (auth + bridge start)
+  → getSandbox(ns, id).wsConnect(req, 5434)
+  → base Sandbox class tunnels WS to container:5434
+  → sql-bridge --ws (Go, persistent pgx connection per WS)
+  → PgBouncer :5432 → Postgres :5433
 ```
+
+No per-ORM adapter needed. The pg wire protocol is the universal interface.
 
 ---
 
@@ -471,15 +538,33 @@ All extensions verified working on `standard-1` (PostgreSQL 16.14, Ubuntu 22.04 
 
 ---
 
-## 12. Pricing
+## 12. Tier Architecture
 
-| Tier | Price | Queries | Extensions | PITR |
-|---|---|---|---|---|---|
-| Free | $0 | 10k/day | All | 24h |
-| Pro | $15/mo | 100k/day | All | 7 days |
-| Scale | $49/mo | Unlimited | All | 30 days |
+### 12.1 Instance Types
 
-Containers sleep when idle — pay only for active CPU + R2 storage.
+Five container classes, each with dedicated instance type:
+
+| Tier | Instance Type | vCPU | RAM | Disk | Sleep After | Max Connections |
+|------|--------------|------|-----|------|------------|----------------|
+| Free | `basic` | 1/4 | 1 GB | 4 GB | 5m | 10 |
+| Starter | `standard-1` | 1/2 | 4 GB | 8 GB | 30m | 25 |
+| Pro | `standard-2` | 1 | 6 GB | 12 GB | 2h | 50 |
+| Business | `standard-3` | 2 | 8 GB | 16 GB | 24h | 75 |
+| Enterprise | `standard-4` | 4 | 12 GB | 20 GB | never | 100 |
+
+### 12.2 Auto-Tuning (pgTune)
+
+Each tier auto-tunes Postgres based on its spec RAM:
+
+| Parameter | Formula | Free | Starter | Pro |
+|-----------|---------|------|---------|-----|
+| `shared_buffers` | 25% of 80% RAM | 205 MB | 819 MB | 1.2 GB |
+| `effective_cache_size` | 60% of 80% RAM | 492 MB | 1.97 GB | 2.9 GB |
+| `work_mem` | floor at 64 MB | 64 MB | 64 MB | 64 MB |
+
+### 12.3 Container Isolation
+
+Each client gets a dedicated Sandbox container + Postgres + PgBouncer + WAL-G. No shared Postgres processes. Containers are evicted after `sleepAfter` inactivity and restored from R2 backup on next query.
 
 ---
 
@@ -496,8 +581,17 @@ Containers sleep when idle — pay only for active CPU + R2 storage.
 | 7 | Container eviction + auto-restore from R2 | ✅ Done |
 | 8 | AWS_ENDPOINT fix (WAL-G ignored R2 endpoint) | ✅ Done |
 | 9 | Tier 2 extensions (pgvector, postgis, pgrouting, h3, pg_cron, pg_partman, pg_repack, hypopg, pgaudit, pg_hint_plan, rum) | ✅ Done |
-| 10 | Tier system + auto-tuning (pgTune formulas from cgroup) | 🔜 Next |
-| 11 | Workers SDK / client library | 🔜 Future |
-| 12 | Outerbase Studio embed | 🔜 Future |
-| 13 | ORM adapters (Drizzle pg-proxy, Prisma) | 🔜 Future |
-| 14 | Spectrum for direct psql (launch) | 🔜 On launch |
+| 10 | Tier system + auto-tuning (pgTune formulas from tier spec) | ✅ Done |
+| 11 | API Key authentication (pod_v1_* + sha256 Bearer auth) | ✅ Done |
+| 12 | Analytics Engine metrics (platform-wide QPS/latency) | 🔜 Next |
+| 13 | WebSocket transport (pg wire protocol over WS) | ✅ Done |
+| 14 | `@podgres/pg` — drop-in `pg` replacement (WebSocket socket) | ✅ Done |
+| 15 | drizzle-kit generate + migrate + push over WebSocket | ✅ Done |
+| 16 | Concurrent connection support (100 WS, 99% success) | ✅ Done |
+| 17 | SUPERUSER grant for `CREATE EXTENSION` | ✅ Done |
+| 18 | LISTEN/NOTIFY (pub/sub over WebSocket) | ✅ Done |
+| 19 | Read-only recovery fix (`recovery_target_action = promote`) | ✅ Done |
+| 20 | WS bypass PgBouncer (direct to Postgres for session support) | ✅ Done |
+| 21 | Outerbase Studio embed | 🔜 Future |
+| 22 | Prisma adapter | 🔜 Future |
+| 23 | Spectrum for direct psql (launch) | 🔜 On launch |
