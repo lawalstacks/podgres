@@ -20,6 +20,7 @@ RUN apt-get update && apt-get install -y curl gnupg lsb-release login \
     postgresql-contrib-16 \
     postgresql-client-16 \
     pgbouncer \
+    pgbackrest \
     postgresql-16-pgvector \
     postgresql-16-postgis-3 \
     postgresql-16-pgrouting \
@@ -34,11 +35,9 @@ RUN apt-get update && apt-get install -y curl gnupg lsb-release login \
     && rm -rf /var/lib/apt/lists/* \
     && ln -s /usr/lib/postgresql/16/bin/* /usr/local/bin/
 
-# WAL-G — statically linked Go binary from GitHub releases
-RUN curl -fsSL https://github.com/wal-g/wal-g/releases/download/v3.0.8/wal-g-pg-20.04-amd64.tar.gz \
-  | tar -xz -C /usr/local/bin/ wal-g-pg-20.04-amd64 \
-  && mv /usr/local/bin/wal-g-pg-20.04-amd64 /usr/local/bin/wal-g \
-  && chmod +x /usr/local/bin/wal-g
+# Create pgBackRest directories
+RUN mkdir -p /etc/pgbackrest /var/lib/pgbackrest /var/log/pgbackrest /var/spool/pgbackrest \
+    && chown -R postgres:postgres /etc/pgbackrest /var/lib/pgbackrest /var/log/pgbackrest /var/spool/pgbackrest
 
 COPY pgbouncer.ini /etc/pgbouncer/pgbouncer.ini
 

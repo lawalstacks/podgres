@@ -3,6 +3,7 @@ import type { DurableObjectState } from '@cloudflare/workers-types';
 import type { Env, Region, Tier } from '../types';
 import { TIERS } from '../types';
 import { classifyQuery, writeQueryMetric } from '../metrics';
+import { recordUsageDirect, getUsageSummary, recordComputeSession, canRunQuery } from '../billing';
 
 const WS_BRIDGE_PORT = 5434;
 
@@ -96,9 +97,9 @@ function generatePostgresConf(clientId: string, cfg: TunedConfig): string {
 		`port = ${PG_PORT}`,
 		'wal_level = replica',
 		'archive_mode = on',
-		"archive_command = '/usr/local/bin/wal-g-wrapper.sh wal-push %p'",
+		"archive_command = 'pgbackrest --stanza=podgres archive-push %p'",
 		'archive_timeout = 60',
-		"restore_command = '/usr/local/bin/wal-g-wrapper.sh wal-fetch %f %p'",
+		"restore_command = 'pgbackrest --stanza=podgres archive-get %f %p'",
 		'max_wal_senders = 10',
 		'wal_keep_size = 1024',
 		`shared_buffers = ${cfg.shared_buffers}`,
@@ -161,8 +162,8 @@ export class PodgresSandboxBase extends Sandbox {
 
 			if (url.pathname === '/stop' && request.method === 'POST') {
 				const clientId = (await this.doState.storage.get<any>('provision_config'))?.clientId;
-				if (clientId) await this.setupWalGEnv(clientId);
-				await this.exec(`. /etc/wal-g.env && PGHOST=127.0.0.1 PGPORT=${PG_PORT} PGUSER=postgres timeout 30 wal-g backup-push ${PGDATA} --verify 2>&1`).catch(() => {});
+				if (clientId) await this.setupPgBackRestConfig(clientId);
+				await this.exec(`pgbackrest --stanza=podgres --type=diff backup`).catch(() => {});
 				const r = Response.json({ status: 'stopped' });
 				this.doState.waitUntil(this.destroy());
 				return r;
@@ -197,6 +198,12 @@ export class PodgresSandboxBase extends Sandbox {
 				return await this.handleMetrics();
 			}
 
+			if (url.pathname === '/usage' && request.method === 'GET') {
+				const authErr = await this.validateRequestKey(request);
+				if (authErr) return authErr;
+				return await this.handleUsage(request);
+			}
+
 			if (url.pathname === '/refresh-pg-stat' && request.method === 'POST') {
 				const { db } = await request.json() as { db: string };
 				const result = await this.doState.storage.get<any>('provision_result');
@@ -224,7 +231,7 @@ export class PodgresSandboxBase extends Sandbox {
 
 	private async createQueryUser(password: string): Promise<{ user: string; password: string }> {
 		const user = 'podgres';
-		const sql = `CREATE USER ${user} WITH SUPERUSER PASSWORD '${password}';\nCREATE DATABASE ${user} OWNER ${user};\nGRANT ALL PRIVILEGES ON DATABASE ${user} TO ${user};\n`;
+		const sql = `CREATE USER ${user} WITH SUPERUSER PASSWORD '${password}';\nCREATE DATABASE ${user} OWNER ${user};\nGRANT ALL PRIVILEGES ON DATABASE ${user} TO ${user};\nALTER USER ${user} SET search_path TO public, pg_stat_statements_schema;\n`;
 		await this.writeFile('/tmp/init.sql', sql);
 		await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -f /tmp/init.sql"`);
 		await this.writeFile('/etc/pgbouncer/userlist.txt', `"${user}" "${password}"`);
@@ -237,24 +244,59 @@ export class PodgresSandboxBase extends Sandbox {
 		return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 	}
 
-	private async setupWalGEnv(clientId: string): Promise<void> {
+	private async setupPgBackRestConfig(clientId: string): Promise<void> {
 		const env = this.env as Env;
-		const walGEnv = [
-			`export WALG_S3_PREFIX=s3://podgres-archive/clients/${clientId}`,
-			'export WALG_COMPRESSION_METHOD=lz4',
-			`export AWS_ACCESS_KEY_ID='${env.R2_ACCESS_KEY_ID}'`,
-			`export AWS_SECRET_ACCESS_KEY='${env.R2_SECRET_ACCESS_KEY}'`,
-			`export AWS_ENDPOINT=https://${env.CF_ACCOUNT_ID}.r2.cloudflarestorage.com`,
-			'export AWS_REGION=auto',
-		].join('\n');
-		await this.writeFile('/etc/wal-g.env', walGEnv);
 
-		const wrapper = `#!/bin/sh
-. /etc/wal-g.env
-exec /usr/local/bin/wal-g "$@"
-`;
-		await this.writeFile('/usr/local/bin/wal-g-wrapper.sh', wrapper);
-		await this.exec('chmod +x /usr/local/bin/wal-g-wrapper.sh');
+		// Create required directories
+		await this.exec('mkdir -p /etc/pgbackrest /var/lib/pgbackrest /var/log/pgbackrest /var/spool/pgbackrest');
+		await this.exec('chown -R postgres:postgres /etc/pgbackrest /var/lib/pgbackrest /var/log/pgbackrest /var/spool/pgbackrest');
+
+		// Write pgbackrest.conf
+		const config = [
+			'[global]',
+			'repo1-type=s3',
+			'repo1-s3-region=auto',
+			`repo1-s3-endpoint=${env.CF_ACCOUNT_ID}.r2.cloudflarestorage.com`,
+			'repo1-s3-bucket=podgres-archive',
+			`repo1-s3-key=${env.R2_ACCESS_KEY_ID}`,
+			`repo1-s3-key-secret=${env.R2_SECRET_ACCESS_KEY}`,
+			'repo1-s3-uri-style=path',
+			`repo1-path=/clients/${clientId}`,
+			'repo1-retention-full=2',
+			'repo1-retention-diff=7',
+			'compress-type=zst',
+			'compress-level=3',
+			'process-max=2',
+			'start-fast=y',
+			'delta=y',
+			'repo1-bundle=y',
+			'io-timeout=120',
+			'protocol-timeout=600',
+			'archive-push-queue-max=10GB',
+			'lock-path=/var/spool/pgbackrest',
+			'log-level-console=info',
+			'log-level-file=off',
+			'',
+			'[podgres]',
+			`pg1-path=${PGDATA}`,
+			`pg1-port=${PG_PORT}`,
+			'pg1-socket-path=/tmp',
+			'pg1-user=postgres',
+			'',
+			'[global:archive-push]',
+			'compress-level=3',
+			'process-max=2',
+			'archive-async=y',
+			'spool-path=/var/spool/pgbackrest',
+			'',
+			'[global:archive-get]',
+			'process-max=2',
+			'archive-async=y',
+			'spool-path=/var/spool/pgbackrest',
+		].join('\n');
+
+		await this.writeFile('/etc/pgbackrest/pgbackrest.conf', config);
+		await this.exec('chown postgres:postgres /etc/pgbackrest/pgbackrest.conf && chmod 600 /etc/pgbackrest/pgbackrest.conf');
 	}
 
 	private async doProvision(clientId: string, region: Region): Promise<void> {
@@ -262,6 +304,7 @@ exec /usr/local/bin/wal-g "$@"
 
 		try {
 			console.log(`[PodgresSandbox] Provisioning client=${clientId} region=${region} tier=${this.tier}`);
+			await this.doState.storage.put('compute_start_at', Date.now());
 
 			const resources = await detectResources((cmd) => this.exec(cmd));
 			const tierInfo = TIERS[this.tier as Tier] || TIERS.free;
@@ -269,15 +312,25 @@ exec /usr/local/bin/wal-g "$@"
 			await this.doState.storage.put('tune_config', this.tuneConfig);
 			console.log(`[PodgresSandbox] Auto-tuned: ${JSON.stringify({ cpu: resources.cpuCount, memMB: tierInfo.ramMB, ...this.tuneConfig })}`);
 
-			await this.setupWalGEnv(clientId);
+			await this.setupPgBackRestConfig(clientId);
 
-			const backupList = await env.ARCHIVE.list({ prefix: `clients/${clientId}/basebackups_005/`, limit: 1 });
-			const hasBackup = backupList.objects.length > 0;
+			// Check for existing backups
+			let hasBackup = false;
+			try {
+				const backupInfo = await this.exec(`pgbackrest --stanza=podgres info --output=json`);
+				if (backupInfo.exitCode === 0) {
+					const info = JSON.parse(backupInfo.stdout);
+					hasBackup = info.length > 0 && info[0].backup && info[0].backup.length > 0;
+				}
+			} catch {
+				// Ignore errors checking backup info
+			}
 			console.log(`[PodgresSandbox] client=${clientId} hasBackup=${hasBackup}`);
 
 			if (hasBackup) {
+				// pgBackRest delta restore (only downloads changed files)
 				await this.exec(`su - postgres -c "mkdir -p ${PGDATA}"`);
-				await this.exec(`. /etc/wal-g.env && wal-g backup-fetch ${PGDATA} LATEST`);
+				await this.exec(`pgbackrest --stanza=podgres --delta restore`);
 				await this.writeFile(`${PGDATA}/postgresql.conf`, generatePostgresConf(clientId, this.tuneConfig));
 				await this.exec(`chown -R postgres:postgres ${PGDATA}`);
 				await this.exec(`touch ${PGDATA}/recovery.signal`);
@@ -308,16 +361,27 @@ exec /usr/local/bin/wal-g "$@"
 
 			if (!hasBackup) {
 				await this.createQueryUser(dbPassword);
-				await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements;'"`);
-				await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d template1 -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements;'"`);
-				const bp = await this.exec(
-					`. /etc/wal-g.env && PGHOST=127.0.0.1 PGPORT=${PG_PORT} PGUSER=postgres timeout 30 wal-g backup-push ${PGDATA} --verify 2>&1`
-				);
+await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -c 'CREATE SCHEMA IF NOT EXISTS pg_stat_statements_schema; CREATE EXTENSION IF NOT EXISTS pg_stat_statements SCHEMA pg_stat_statements_schema;'"`);
+
+			// Create stanza (must be done before first backup)
+				const stanzaResult = await this.exec(`pgbackrest --stanza=podgres stanza-create`);
+				if (stanzaResult.exitCode !== 0) {
+					console.error(`[PodgresSandbox] stanza-create failed: ${stanzaResult.stderr || stanzaResult.stdout}`);
+				} else {
+					console.log(`[PodgresSandbox] stanza-create ok`);
+				}
+				// stanza-create runs as root — fix ownership so postgres archiver can read
+				await this.exec('chown -R postgres:postgres /var/lib/pgbackrest /var/log/pgbackrest /var/spool/pgbackrest');
+
+				const bp = await this.exec(`pgbackrest --stanza=podgres --type=full backup`);
 				if (bp.exitCode !== 0) {
 					backupError = (bp.stderr || bp.stdout || 'unknown error').trim();
-					console.error(`[PodgresSandbox] wal-g backup-push failed: ${backupError}`);
+					console.error(`[PodgresSandbox] pgbackrest backup failed: ${backupError}`);
+					// Dump PG log for debugging archive_command failures
+					const pgLog = await this.exec('tail -30 /tmp/pg.log 2>/dev/null || echo "no pg log"');
+					console.error(`[PodgresSandbox] pg.log: ${pgLog.stdout?.trim()}`);
 				} else {
-					console.log(`[PodgresSandbox] wal-g backup-push ok: ${bp.stdout?.slice(0, 200)}`);
+					console.log(`[PodgresSandbox] pgbackrest backup ok: ${bp.stdout?.slice(0, 200)}`);
 					await this.doState.storage.put('has_backup', true);
 				}
 			} else {
@@ -348,6 +412,10 @@ exec /usr/local/bin/wal-g "$@"
 			storedKeys[initialKeyId] = { keyId: initialKeyId, keyHash: initialKeyHash, name: 'default', createdAt: Date.now() };
 			await this.doState.storage.put('api_keys', storedKeys);
 
+			// Construct connection string
+			const workerUrl = (env as any).WORKER_URL || 'podgres.lawalqozim.workers.dev';
+			const connectionString = `postgres://${user}:${initialKey}@${workerUrl}/${clientId}`;
+
 			const result: Record<string, any> = {
 				clientId,
 				region,
@@ -356,6 +424,8 @@ exec /usr/local/bin/wal-g "$@"
 				apiKey: initialKey,
 				dbPassword,
 				user,
+				connectionString,
+				hostname: workerUrl,
 				type: 'http-query',
 				note: 'Save this API key — it will not be shown again.',
 			};
@@ -373,35 +443,107 @@ exec /usr/local/bin/wal-g "$@"
 		}
 	}
 
-	private async ensurePostgres(clientId: string): Promise<void> {
-		const pgCheck = await this.exec(`su - postgres -c "pg_isready -h 127.0.0.1 -p ${PG_PORT} -q && echo ready || echo not_ready"`);
-		if (pgCheck.stdout.trim() === 'ready') return;
-
-		console.log(`[PodgresSandbox] Postgres not running, restoring from backup...`);
-		const hasBackup = (await this.doState.storage.get<boolean>('has_backup')) ?? false;
-		if (!hasBackup) throw new Error('No backup available for restore');
-
-		const storedTuneConfig = await this.doState.storage.get<TunedConfig>('tune_config');
-		const tuneCfg = storedTuneConfig || calcConfig(1, 4096, this.tier);
-
-		await this.setupWalGEnv(clientId);
-		await this.exec(`su - postgres -c "mkdir -p ${PGDATA}"`);
-		await this.exec(`. /etc/wal-g.env && wal-g backup-fetch ${PGDATA} LATEST`);
-		await this.writeFile(`${PGDATA}/postgresql.conf`, generatePostgresConf(clientId, tuneCfg));
-		await this.exec(`chown -R postgres:postgres ${PGDATA}`);
-		await this.exec(`touch ${PGDATA}/recovery.signal`);
-
-		const pgStart = await this.exec(`su - postgres -c "pg_ctl -D ${PGDATA} -l /tmp/pg.log -o '-p ${PG_PORT} -k /tmp' start"`);
-		if (pgStart.exitCode !== 0) throw new Error(`pg_ctl restore failed`);
-
-		for (let i = 0; i < 60; i++) {
-			const ready = await this.exec(`su - postgres -c "pg_isready -h 127.0.0.1 -p ${PG_PORT} -q && echo ready || echo waiting"`);
-			if (ready.stdout.trim() === 'ready') break;
-			await new Promise((r) => setTimeout(r, 1000));
+	private async restoreFromBackup(clientId: string): Promise<void> {
+		// Try pgBackRest first
+		try {
+			await this.setupPgBackRestConfig(clientId);
+			const pgbrInfo = await this.exec(`pgbackrest --stanza=podgres info --output=json`);
+			if (pgbrInfo.exitCode === 0) {
+				const info = JSON.parse(pgbrInfo.stdout);
+				if (info.length > 0 && info[0].backup && info[0].backup.length > 0) {
+					console.log(`[PodgresSandbox] Restoring from pgBackRest backup`);
+					await this.exec(`pgbackrest --stanza=podgres --delta restore`);
+					return;
+				}
+			}
+		} catch (e: any) {
+			console.log(`[PodgresSandbox] pgBackRest restore failed: ${e.message}`);
 		}
 
-		await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements;'"`);
-		await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d template1 -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements;'"`);
+		// Fallback to WAL-G (legacy)
+		const env = this.env as Env;
+		const hasWalgBackup = (await env.ARCHIVE.list({
+			prefix: `clients/${clientId}/basebackups_005/`,
+			limit: 1
+		})).objects.length > 0;
+
+		if (hasWalgBackup) {
+			console.log(`[PodgresSandbox] Falling back to WAL-G for legacy backup`);
+			// Write WAL-G config
+			const walGEnv = [
+				`export WALG_S3_PREFIX=s3://podgres-archive/clients/${clientId}`,
+				'export WALG_COMPRESSION_METHOD=lz4',
+				`export AWS_ACCESS_KEY_ID='${env.R2_ACCESS_KEY_ID}'`,
+				`export AWS_SECRET_ACCESS_KEY='${env.R2_SECRET_ACCESS_KEY}'`,
+				`export AWS_ENDPOINT=https://${env.CF_ACCOUNT_ID}.r2.cloudflarestorage.com`,
+				'export AWS_REGION=auto',
+			].join('\n');
+			await this.writeFile('/etc/wal-g.env', walGEnv);
+
+			const wrapper = `#!/bin/sh
+. /etc/wal-g.env
+exec /usr/local/bin/wal-g "$@"
+`;
+			await this.writeFile('/usr/local/bin/wal-g-wrapper.sh', wrapper);
+			await this.exec('chmod +x /usr/local/bin/wal-g-wrapper.sh');
+
+			// Restore using WAL-G
+			await this.exec(`su - postgres -c "mkdir -p ${PGDATA}"`);
+			await this.exec(`. /etc/wal-g.env && wal-g backup-fetch ${PGDATA} LATEST`);
+
+			// Take pgBackRest backup for future restores
+			console.log(`[PodgresSandbox] Taking pgBackRest backup for future restores`);
+			await this.setupPgBackRestConfig(clientId);
+			await this.exec(`pgbackrest --stanza=podgres stanza-create`).catch(() => {});
+			await this.exec(`pgbackrest --stanza=podgres --type=full backup`).catch(() => {});
+
+			return;
+		}
+
+		throw new Error('No backup available for restore');
+	}
+
+	private async ensurePostgres(clientId: string): Promise<void> {
+		const pgCheck = await this.exec(`su - postgres -c "pg_isready -h 127.0.0.1 -p ${PG_PORT} -q && echo ready || echo not_ready"`);
+		let justRestored = false;
+
+		if (pgCheck.stdout.trim() !== 'ready') {
+			console.log(`[PodgresSandbox] Postgres not running, restoring from backup...`);
+			justRestored = true;
+			await this.doState.storage.put('compute_start_at', Date.now());
+			const hasBackup = (await this.doState.storage.get<boolean>('has_backup')) ?? false;
+			if (!hasBackup) throw new Error('No backup available for restore');
+
+			const storedTuneConfig = await this.doState.storage.get<TunedConfig>('tune_config');
+			const tuneCfg = storedTuneConfig || calcConfig(1, 4096, this.tier);
+
+			await this.restoreFromBackup(clientId);
+			await this.writeFile(`${PGDATA}/postgresql.conf`, generatePostgresConf(clientId, tuneCfg));
+			await this.exec(`chown -R postgres:postgres ${PGDATA}`);
+			await this.exec(`touch ${PGDATA}/recovery.signal`);
+
+			const pgStart = await this.exec(`su - postgres -c "pg_ctl -D ${PGDATA} -l /tmp/pg.log -o '-p ${PG_PORT} -k /tmp' start"`);
+			if (pgStart.exitCode !== 0) throw new Error(`pg_ctl restore failed`);
+
+			await this.ensureWSBridge(clientId).catch((e) =>
+				console.error(`[PodgresSandbox] ws bridge restore failed: ${e.message}`),
+			);
+
+			console.log(`[PodgresSandbox] Postgres restored from backup (tier=${this.tier})`);
+		}
+
+		// Wait for PG to accept connections + recovery to complete (single fast loop)
+		for (let i = 0; i < 100; i++) {
+			const ready = await this.exec(`su - postgres -c "pg_isready -h 127.0.0.1 -p ${PG_PORT} -q && echo ready || echo waiting"`);
+			if (ready.stdout.trim() === 'ready') {
+				if (!justRestored) break;
+				const inRecovery = await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -tAc 'SELECT pg_is_in_recovery()' 2>/dev/null"`);
+				if (inRecovery.stdout.trim() === 'f') break;
+			}
+			await new Promise((r) => setTimeout(r, 200));
+		}
+
+		await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -c 'CREATE SCHEMA IF NOT EXISTS pg_stat_statements_schema; CREATE EXTENSION IF NOT EXISTS pg_stat_statements SCHEMA pg_stat_statements_schema;'"`);
 
 		const result = await this.doState.storage.get<any>('provision_result');
 		await this.writeFile('/etc/pgbouncer/userlist.txt', `"${result?.user || 'podgres'}" "${this.getDbPassword(result)}"`);
@@ -413,12 +555,6 @@ exec /usr/local/bin/wal-g "$@"
 			const bLog = await this.exec('cat /tmp/bouncer.log');
 			console.error(`[PodgresSandbox] pgbouncer restore failed (exit=${bd.exitCode}): ${bLog.stdout || bd.stderr}`);
 		}
-
-		await this.ensureWSBridge(clientId).catch((e) =>
-			console.error(`[PodgresSandbox] ws bridge restore failed: ${e.message}`),
-		);
-
-		console.log(`[PodgresSandbox] Postgres restored from backup (tier=${this.tier})`);
 	}
 
 	private async validateRequestKey(request: Request): Promise<Response | null> {
@@ -477,7 +613,7 @@ exec /usr/local/bin/wal-g "$@"
 
 	private async refreshPgStatStatements(clientId: string, db: string): Promise<void> {
 		try {
-			const file = JSON.stringify({ sql: "SELECT queryid, query, calls, round(mean_exec_time::numeric, 2) AS mean_ms, round(total_exec_time::numeric, 2) AS total_ms, rows, round(shared_blks_hit::numeric / nullif(shared_blks_hit + shared_blks_read, 0) * 100, 1) AS cache_hit_pct, round(min_exec_time::numeric, 2) AS min_ms, round(max_exec_time::numeric, 2) AS max_ms FROM pg_stat_statements ORDER BY mean_exec_time DESC LIMIT 25", params: [] });
+			const file = JSON.stringify({ sql: "SELECT queryid, query, calls, round(mean_exec_time::numeric, 2) AS mean_ms, round(total_exec_time::numeric, 2) AS total_ms, rows, round(shared_blks_hit::numeric / nullif(shared_blks_hit + shared_blks_read, 0) * 100, 1) AS cache_hit_pct, round(min_exec_time::numeric, 2) AS min_ms, round(max_exec_time::numeric, 2) AS max_ms FROM pg_stat_statements_schema.pg_stat_statements ORDER BY mean_exec_time DESC LIMIT 25", params: [] });
 			const path = '/tmp/pg_stat_metrics.json';
 			await this.writeFile(path, file);
 			const res = await this.exec(`/usr/local/bin/sql-bridge -file ${path} -db ${db} -timeout 10`);
@@ -549,6 +685,16 @@ exec /usr/local/bin/wal-g "$@"
 		const clientId = result.clientId as string;
 		await this.ensurePostgres(clientId);
 
+		// Check balance before executing query
+		try {
+			const check = await canRunQuery((this.env as Env).DB, clientId, this.tier);
+			if (!check.allowed) {
+				return Response.json({ error: check.reason || 'Insufficient balance' }, { status: 402 });
+			}
+		} catch (e: any) {
+			console.error(`[PodgresSandbox] balance check failed: ${e.message}`);
+		}
+
 		const { sql, params } = await request.json() as { sql: string; params?: any[] };
 		if (!sql) return Response.json({ error: 'sql is required' }, { status: 400 });
 
@@ -566,12 +712,18 @@ exec /usr/local/bin/wal-g "$@"
 
 			if (res.exitCode !== 0) {
 				writeQueryMetric(this.env as any, clientId, this.tier, 'error', durationMs, 0);
+				this.doState.waitUntil(
+					recordUsageDirect((this.env as Env).DB, clientId, this.tier, durationMs, 'error', 0)
+				);
 				return Response.json({ error: res.stderr || 'Query failed' }, { status: 400 });
 			}
 
 			const parsed = JSON.parse(res.stdout.trim());
 			const rowCount = parsed.rowCount ?? parsed.rows?.length ?? 0;
 			writeQueryMetric(this.env as any, clientId, this.tier, queryType, durationMs, rowCount);
+			this.doState.waitUntil(
+				recordUsageDirect((this.env as Env).DB, clientId, this.tier, durationMs, queryType, rowCount)
+			);
 
 			this.doState.waitUntil(
 				(this.env as Env).PG_STAT_QUEUE.send({ clientId, db, tier: this.tier })
@@ -581,6 +733,9 @@ exec /usr/local/bin/wal-g "$@"
 		} catch (err: any) {
 			const durationMs = Math.round(performance.now() - bridgeStart);
 			writeQueryMetric(this.env as any, clientId, this.tier, 'error', durationMs, 0);
+			this.doState.waitUntil(
+				recordUsageDirect((this.env as Env).DB, clientId, this.tier, durationMs, 'error', 0)
+			);
 			return Response.json({ error: err.message }, { status: 500 });
 		}
 	}
@@ -596,17 +751,48 @@ exec /usr/local/bin/wal-g "$@"
 		});
 	}
 
+	private async handleUsage(request: Request): Promise<Response> {
+		const result = await this.doState.storage.get<any>('provision_result');
+		if (!result) return Response.json({ error: 'Not provisioned' }, { status: 400 });
+
+		const url = new URL(request.url);
+		const hours = parseInt(url.searchParams.get('hours') || '24');
+
+		const db = (this.env as Env).DB;
+		const summary = await getUsageSummary(db, result.clientId);
+		return Response.json(summary);
+	}
+
 	private async handleDestroy(): Promise<Response> {
 		try {
-			const bp = await this.exec(`. /etc/wal-g.env && PGHOST=127.0.0.1 PGPORT=${PG_PORT} PGUSER=postgres timeout 30 wal-g backup-push ${PGDATA} --verify 2>&1`);
+			const clientId = (await this.doState.storage.get<any>('provision_config'))?.clientId;
+			if (clientId) await this.setupPgBackRestConfig(clientId);
+			const bp = await this.exec(`pgbackrest --stanza=podgres --type=diff backup`);
 			if (bp.exitCode !== 0) {
-				console.error(`[PodgresSandbox] destroy wal-g failed: ${bp.stderr || bp.stdout}`);
+				console.error(`[PodgresSandbox] destroy pgbackrest failed: ${bp.stderr || bp.stdout}`);
 			}
 			await this.exec(`su - postgres -c "pg_ctl -D ${PGDATA} stop -m fast"`);
 			await this.exec('pkill -f pgbouncer 2>/dev/null || true');
 			await this.exec('pkill -f sql-bridge 2>/dev/null || true');
 		} catch {
 			// Best-effort
+		}
+
+		// Record compute session before destroying
+		const computeStartAt = await this.doState.storage.get<number>('compute_start_at');
+		const result = await this.doState.storage.get<any>('provision_result');
+		if (computeStartAt && result?.clientId) {
+			try {
+				await recordComputeSession(
+					(this.env as Env).DB,
+					result.clientId,
+					this.tier,
+					computeStartAt,
+					Date.now(),
+				);
+			} catch (e: any) {
+				console.error(`[PodgresSandbox] recordComputeSession failed: ${e.message}`);
+			}
 		}
 
 		await this.destroy();

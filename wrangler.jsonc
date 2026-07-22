@@ -116,6 +116,7 @@
 	],
 	"vars": {
 		"CF_ACCOUNT_ID": "88e691811313b7b6f9ffc8b1f25b64e0",
+		"WORKER_URL": "podgres.lawalqozim.workers.dev",
 		"SANDBOX_LOG_LEVEL": "debug",
 		"SANDBOX_INSTANCE_TIMEOUT_MS": "180000",
 		"SANDBOX_PORT_TIMEOUT_MS": "180000",

@@ -29,11 +29,16 @@ async function main() {
 		outfile: path.resolve(__dirname, 'dist', 'index.js'),
 	});
 
-	await esbuild.build({
+	const esmShared = {
 		...shared,
 		format: 'esm',
 		outfile: path.resolve(__dirname, 'dist', 'index.mjs'),
-	});
+		banner: {
+			js: `import { createRequire } from 'module'; const require = createRequire(import.meta.url);`,
+		},
+	};
+
+	await esbuild.build(esmShared);
 }
 
 main().catch((err) => {

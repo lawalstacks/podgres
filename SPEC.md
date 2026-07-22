@@ -192,12 +192,15 @@ This is a significant improvement over CSV parsing which flattens everything to 
 // 4. WAL-G backup-fetch PGDATA LATEST
 // 5. Write postgresql.conf (with recovery_target_action = promote) + recovery.signal + chown
 // 6. pg_ctl start — Postgres replays WAL in recovery mode
-// 7. Wait pg_isready (up to 60s for recovery)
-// 8. Postgres reaches end of WAL → auto-promotes to read-write
-//    (recovery_target_action = promote in postgresql.conf)
+// 7. Wait pg_isready (up to 20s with 200ms polling)
+// 8. Check pg_is_in_recovery() until it returns false
 // 9. Start PgBouncer
 // 10. Query API is live
 ```
+
+> **Recovery Optimization**: Single combined loop with 200ms polling (20s worst case) instead of two sequential loops (90s worst case). If PG was already running, breaks immediately with no wait.
+
+> **Schema Mismatch Retry**: If first query after wake fails with SQLSTATE 42703 (column missing) or 42P01 (table missing), auto-retries once after 2s delay.
 
 > **`recovery_target_action = promote`** is set in `postgresql.conf`. When Postgres finishes replaying WAL segments on cold start, it automatically promotes itself to read-write mode instead of staying in read-only recovery. Without this, the database is stuck read-only until manually promoted with `pg_ctl promote`.
 
@@ -568,30 +571,131 @@ Each client gets a dedicated Sandbox container + Postgres + PgBouncer + WAL-G. N
 
 ---
 
-## 13. Build Phases
+## 13. Production Readiness
 
-| Phase | What | Status |
-|---|---|---|---|---|
-| 1 | Container: Postgres + PgBouncer + WAL-G | ✅ Done |
-| 2 | Provisioning pipeline (DO + Sandbox) | ✅ Done |
-| 3 | HTTP Query API (psql --csv) | ✅ Done |
-| 4 | sql-bridge (Go + pgx, production query engine) | ✅ Done |
-| 5 | R2 backup system (base backup + WAL archiving) | ✅ Done |
-| 6 | Multi-statement SQL + transaction support | ✅ Done |
-| 7 | Container eviction + auto-restore from R2 | ✅ Done |
-| 8 | AWS_ENDPOINT fix (WAL-G ignored R2 endpoint) | ✅ Done |
-| 9 | Tier 2 extensions (pgvector, postgis, pgrouting, h3, pg_cron, pg_partman, pg_repack, hypopg, pgaudit, pg_hint_plan, rum) | ✅ Done |
-| 10 | Tier system + auto-tuning (pgTune formulas from tier spec) | ✅ Done |
-| 11 | API Key authentication (pod_v1_* + sha256 Bearer auth) | ✅ Done |
-| 12 | Analytics Engine metrics (platform-wide QPS/latency) | 🔜 Next |
-| 13 | WebSocket transport (pg wire protocol over WS) | ✅ Done |
-| 14 | `@podgres/pg` — drop-in `pg` replacement (WebSocket socket) | ✅ Done |
-| 15 | drizzle-kit generate + migrate + push over WebSocket | ✅ Done |
-| 16 | Concurrent connection support (100 WS, 99% success) | ✅ Done |
-| 17 | SUPERUSER grant for `CREATE EXTENSION` | ✅ Done |
-| 18 | LISTEN/NOTIFY (pub/sub over WebSocket) | ✅ Done |
-| 19 | Read-only recovery fix (`recovery_target_action = promote`) | ✅ Done |
-| 20 | WS bypass PgBouncer (direct to Postgres for session support) | ✅ Done |
-| 21 | Outerbase Studio embed | 🔜 Future |
-| 22 | Prisma adapter | 🔜 Future |
-| 23 | Spectrum for direct psql (launch) | 🔜 On launch |
+### Phase Summary
+
+| Phase | Area | Status |
+|-------|------|--------|
+| **Alpha** | Core infrastructure (container, provisioning, HTTP API, R2 backup, tiers, auth) | ✅ Complete |
+| **Beta** | ORM compatibility (WebSocket, `@podgres/pg`, drizzle-kit, LISTEN/NOTIFY, recovery) | ✅ Complete |
+| **GA** | Developer experience (`@podgres/client`, docs, billing) | ✅ In progress |
+| **Post-GA** | Extras (Outerbase, Prisma, Spectrum, branching, replicas) | 🔜 Future |
+
+### Alpha — Core Infrastructure
+
+| # | What | Status |
+|---|---|---|
+| 1 | Container: PostgreSQL 16 + PgBouncer + WAL-G + pgvector, postgis, extensions | ✅ |
+| 2 | Provisioning pipeline (DO + Sandbox — initdb, user, database) | ✅ |
+| 3 | HTTP Query API (sql-bridge Go binary with pgx, typed JSON) | ✅ |
+| 4 | Multi-statement SQL + transaction support | ✅ |
+| 5 | R2 backup system (WAL archiving + base backup + cold-start restore) | ✅ |
+| 6 | Container eviction on idle + auto-restore from R2 | ✅ |
+| 7 | Tier system (free/starter/pro/business/enterprise) + auto-tuning (pgTune) | ✅ |
+| 8 | API Key authentication (pod_v1_* + sha256 Bearer auth) | ✅ |
+| 9 | WAL-G endpoint fix (`AWS_ENDPOINT` vs `AWS_ENDPOINT_URL`) | ✅ |
+
+### Beta — ORM Compatibility
+
+| # | What | Status |
+|---|---|---|
+| 10 | WebSocket transport (pg wire protocol over wss://) | ✅ |
+| 11 | `@podgres/pg` — drop-in `pg` replacement (WebSocketSocket) | ✅ |
+| 12 | Published to npm (`@podgres/pg@0.1.0`) | ✅ |
+| 13 | drizzle-kit generate + migrate + push over WebSocket | ✅ |
+| 14 | Concurrent connection support (100 WS, 99% success) | ✅ |
+| 15 | SUPERUSER grant for `CREATE EXTENSION` (pgvector, etc.) | ✅ |
+| 16 | LISTEN/NOTIFY (pub/sub over WebSocket, 6/6 deliveries verified) | ✅ |
+| 17 | Read-only recovery fix (`recovery_target_action = promote`) | ✅ |
+| 18 | WS bypass PgBouncer (direct to Postgres for session support) | ✅ |
+| 19 | Recovery optimization (200ms polling, 20s worst case) | ✅ |
+| 20 | Schema mismatch retry (SQLSTATE 42703/42P01 auto-retry) | ✅ |
+| 21 | sql-bridge `rows.Err()` fix (INSERT/UPDATE/DELETE error handling) | ✅ |
+
+### GA Launch — Developer Experience
+
+| # | What | Status |
+|---|---|---|
+| 22 | `@podgres/client` (lightweight HTTP SDK for Workers + Node.js) | 🔜 Next |
+| 23 | Quickstart docs (copy-paste for 3 access patterns) | 🔜 Next |
+| 24 | Analytics Engine metrics (platform-wide QPS/latency) | 🔜 Next |
+| 25 | Drizzle demo app (full CRUD operations) | ✅ Complete |
+| 26 | Admin metrics API (platform-wide stats) | ✅ Complete |
+| 27 | Per-database metrics API | ✅ Complete |
+| 28 | Usage/billing API endpoint | ✅ Complete |
+
+### Post-GA
+
+| # | What | Status |
+|---|---|---|
+| 29 | Outerbase Studio embed (web SQL editor) | 🔜 Future |
+| 30 | Prisma driver adapter | 🔜 Future |
+| 31 | Spectrum for direct psql | 🔜 On launch |
+
+---
+
+## Architecture Decision: Cloudflare Komodo UI + React Router v7
+
+**Date**: 2026-07-22
+**Decision**: Use Cloudflare Komodo UI for user-facing dashboard components, built with React Router v7.
+
+### Why Komodo UI
+
+- **Cloudflare-native**: First-party Cloudflare component library, tight integration with Cloudflare's design language
+- **Works with Workers**: Designed to run on Cloudflare Workers/Pages (same runtime as Podgres control plane)
+- **React Router v7**: File-based routing with SSR/SSG support, loaders, actions — ideal for the dashboard's data-heavy pages (database list, metrics, logs)
+
+### What Komodo UI provides
+
+- Pre-built components: tables, forms, cards, modals, toasts, navigation
+- Consistent with Cloudflare dashboard styling
+- Accessible (ARIA-compliant)
+- Dark/light theme support
+
+### Implementation plan
+
+- Dashboard at `podgres.lawalqozim.workers.dev/dashboard` (or subdomain)
+- Pages: database list, database detail (connection info, metrics, queries), settings, billing
+- Uses `@podgres/client` for API calls from the dashboard Worker
+- React Router v7 for routing, Cloudflare Workers adapter for deployment
+
+---
+
+## pgBackRest Migration — Complete
+
+**Date**: 2026-07-22
+
+Replaced WAL-G with pgBackRest for backup/restore. Key fixes applied during implementation:
+
+| Issue | Root Cause | Fix |
+|-------|-----------|-----|
+| Error 056: unable to find primary cluster | pgBackRest couldn't find PostgreSQL socket | Added `pg1-socket-path=/tmp` to stanza config |
+| Error 056: role "root" does not exist | pgBackRest connected as root (default) | Added `pg1-user=postgres` to stanza config |
+| Error 082: WAL not archived (Permission denied) | `archive-push` runs as postgres but config owned by root | `chown postgres:postgres pgbackrest.conf` |
+| Error 041: `/tmp/pgbackrest/podgres.stop` Permission denied | Default lock-path `/tmp/pgbackrest/` owned by root | Added `lock-path=/var/spool/pgbackrest` to global config |
+| Error 056 on destroy | `handleDestroy` didn't call `setupPgBackRestConfig` | Added config setup before pgbackrest commands |
+| stanza-create files owned by root | `stanza-create` runs as root, creates files in `/var/lib/pgbackrest` | Re-chown after stanza-create: `chown -R postgres:postgres /var/lib/pgbackrest` |
+| drizzle-kit push fails | `pg_stat_statements` creates views in `public` schema | Install extension in `pg_stat_statements_schema`, add to user `search_path` |
+
+### Benchmark Results
+
+**Test database:** `test-drizzle` (users + posts tables)
+
+| Metric | WAL-G | pgBackRest | Improvement |
+|--------|-------|------------|-------------|
+| Cold start time | ~21s | **9.3s** | **56% faster** |
+| Backup type | Full + WAL replay | Delta restore | Only changed files |
+| Compression | lz4 | zstd (level 3) | Better ratio |
+| Data integrity | ✅ | ✅ | Timestamps, relations preserved |
+
+### Transport Benchmark (HTTP Proxy vs Pool WebSocket)
+
+| Metric | HTTP Proxy | Pool (WebSocket) |
+|--------|-----------|-----------------|
+| Cold start | 9.3s | ~1.7s (HTTP wake) + WS connect |
+| Warm query | < 10ms | 304ms first, < 10ms after |
+| Transactions | ❌ | ✅ |
+| Best for | Serverless/edge | Traditional server |
+
+See `PGBACKREST_SPEC.md` for full transport benchmark details.

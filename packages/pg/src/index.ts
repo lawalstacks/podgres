@@ -8,6 +8,10 @@
 //   Client / Pool  — Full pg wire protocol via WebSocket (for ORMs, migrations)
 //   sql / neon()   — HTTP one-shot queries (for simple API routes)
 
+import { Pool } from './pool';
+import { Client } from './client';
+import { types } from './types-shim';
+
 export { Client } from './client';
 export { Pool } from './pool';
 export type { PoolConfig, PoolClient } from './pool';
@@ -20,3 +24,5 @@ export { defaults, builtins, TypeOverridesImpl } from './types';
 export type { FieldDef, QueryResult, QueryConfig, QueryResultCallback, Notification, TypeOverrides, ConnectionConfig } from './types';
 
 export const native: null = null;
+
+export default { Pool, Client, types };

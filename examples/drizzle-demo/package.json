@@ -1,0 +1,31 @@
+{
+  "name": "@podgres/drizzle-demo",
+  "version": "1.0.0",
+  "overrides": {
+    "pg": "npm:@podgres/pg@^0.3.1"
+  },
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "db:push": "drizzle-kit push",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "drizzle-kit migrate",
+    "db:studio": "drizzle-kit studio"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.0.0",
+    "@podgres/client": "^0.2.0",
+    "dotenv": "^16.0.0",
+    "drizzle-orm": "^0.45.2",
+    "hono": "^4.12.0"
+  },
+  "devDependencies": {
+    "@podgres/pg": "^0.3.1",
+    "@types/node": "^22.20.1",
+    "drizzle-kit": "^0.30.0",
+    "pg": "npm:@podgres/pg@^0.3.1",
+    "tsx": "^4.0.0",
+    "typescript": "^5.0.0"
+  }
+}

@@ -1,7 +1,7 @@
 # Podgres ORM Adapters & Client SDK — Spec
 
-**Status**: Active — `@podgres/pg` implemented, drizzle-kit working  
-**Date**: 2026-07-21
+**Status**: Active — `@podgres/pg` implemented, drizzle-kit working, drizzle-demo fully functional  
+**Date**: 2026-07-22
 
 ---
 
@@ -259,13 +259,20 @@ All layers return consistent errors:
 | 6 | drizzle-kit migrate over WebSocket | ✅ Done |
 | 7 | Concurrent connections (100 WS, 99% success) | ✅ Done |
 | 8 | Transactions over WebSocket (BEGIN/COMMIT) | ✅ Done |
-| 9 | Publish `@podgres/pg` to npm | 🔜 Next |
-| 10 | HTTP-only `sql` template tag (Neon-compatible) | 🔜 Next |
-| 11 | `@podgres/client` (first-party HTTP SDK) | 🔜 Future |
-| 12 | Workers binding variant | 🔜 Future |
-| 13 | Python / Go clients | 🔜 Future |
-| 14 | Prisma adapter | 🔜 Future |
-| 15 | Documentation site (copy-paste examples) | 🔜 Future |
+| 9 | Drizzle demo app (full CRUD operations) | ✅ Done |
+| 10 | Admin metrics API (platform-wide stats) | ✅ Done |
+| 11 | Per-database metrics API | ✅ Done |
+| 12 | Usage/billing API endpoint | ✅ Done |
+| 13 | sql-bridge `rows.Err()` fix | ✅ Done |
+| 14 | Recovery optimization (200ms polling) | ✅ Done |
+| 15 | Schema mismatch retry | ✅ Done |
+| 16 | Publish `@podgres/pg` to npm | 🔜 Next |
+| 17 | HTTP-only `sql` template tag (Neon-compatible) | 🔜 Next |
+| 18 | `@podgres/client` (first-party HTTP SDK) | 🔜 Future |
+| 19 | Workers binding variant | 🔜 Future |
+| 20 | Python / Go clients | 🔜 Future |
+| 21 | Prisma adapter | 🔜 Future |
+| 22 | Documentation site (copy-paste examples) | 🔜 Future |
 
 ---
 
@@ -275,3 +282,6 @@ All layers return consistent errors:
 2. **Connection pooling** — ✅ Resolved. `@podgres/pg` bundles pg's Pool class, which manages real WebSocket connections. Each Pool instance maintains up to `max` WebSocket connections. One WS = one persistent pgx connection via sql-bridge.
 3. **Migration tools** — ✅ Resolved. drizzle-kit generate, migrate, and push all work end-to-end over WebSocket. Tested with schema containing users table (id, name, email, created_at).
 4. **Prisma Migrate** — ❌ Not yet resolved. Prisma uses its own engine binary, not `pg`. A driver adapter would be needed but is not implemented yet. Prisma may need the Spectrum tunnel for direct pg connections.
+5. **Error handling in sql-bridge** — ✅ Resolved. Added `rows.Err()` checks after `rows.Close()` and `for rows.Next()` loop. INSERT/UPDATE/DELETE errors now properly surface to clients.
+6. **Schema recovery on wake** — ✅ Resolved. Added `pg_is_in_recovery()` check in `ensurePostgres()` with optimized 200ms polling loop.
+7. **Schema mismatch retry** — ✅ Resolved. Auto-retry once on SQLSTATE 42703/42P01 errors after 2s delay.

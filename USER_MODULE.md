@@ -28,7 +28,7 @@ Browser ──→ User Worker (auth + UI) ──→ Podgres API Worker (service 
 | Framework | Hono (same as API Worker) | Consistent, edge-native |
 | Auth | Cloudflare Access + session tokens | Zero setup, users login via Google/GitHub |
 | Sessions | KV (30min TTL) | Fast reads, edge-cached |
-| UI | Hono JSX or React Router v7 | SSR on Workers, no extra infra |
+| UI | **Cloudflare Komodo UI + React Router v7** | First-party CF component library, SSR on Workers, file-based routing |
 | Styling | Tailwind CSS v4 | Utility-first, small bundle |
 | Deploy | Separate `wrangler.jsonc` | Independent scaling, no blast radius |
 
