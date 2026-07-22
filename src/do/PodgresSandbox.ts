@@ -382,30 +382,44 @@ exec /usr/local/bin/wal-g "$@"
 
 	private async ensurePostgres(clientId: string): Promise<void> {
 		const pgCheck = await this.exec(`su - postgres -c "pg_isready -h 127.0.0.1 -p ${PG_PORT} -q && echo ready || echo not_ready"`);
-		if (pgCheck.stdout.trim() === 'ready') return;
+		let justRestored = false;
 
-		console.log(`[PodgresSandbox] Postgres not running, restoring from backup...`);
-		await this.doState.storage.put('compute_start_at', Date.now());
-		const hasBackup = (await this.doState.storage.get<boolean>('has_backup')) ?? false;
-		if (!hasBackup) throw new Error('No backup available for restore');
+		if (pgCheck.stdout.trim() !== 'ready') {
+			console.log(`[PodgresSandbox] Postgres not running, restoring from backup...`);
+			justRestored = true;
+			await this.doState.storage.put('compute_start_at', Date.now());
+			const hasBackup = (await this.doState.storage.get<boolean>('has_backup')) ?? false;
+			if (!hasBackup) throw new Error('No backup available for restore');
 
-		const storedTuneConfig = await this.doState.storage.get<TunedConfig>('tune_config');
-		const tuneCfg = storedTuneConfig || calcConfig(1, 4096, this.tier);
+			const storedTuneConfig = await this.doState.storage.get<TunedConfig>('tune_config');
+			const tuneCfg = storedTuneConfig || calcConfig(1, 4096, this.tier);
 
-		await this.setupWalGEnv(clientId);
-		await this.exec(`su - postgres -c "mkdir -p ${PGDATA}"`);
-		await this.exec(`. /etc/wal-g.env && wal-g backup-fetch ${PGDATA} LATEST`);
-		await this.writeFile(`${PGDATA}/postgresql.conf`, generatePostgresConf(clientId, tuneCfg));
-		await this.exec(`chown -R postgres:postgres ${PGDATA}`);
-		await this.exec(`touch ${PGDATA}/recovery.signal`);
+			await this.setupWalGEnv(clientId);
+			await this.exec(`su - postgres -c "mkdir -p ${PGDATA}"`);
+			await this.exec(`. /etc/wal-g.env && wal-g backup-fetch ${PGDATA} LATEST`);
+			await this.writeFile(`${PGDATA}/postgresql.conf`, generatePostgresConf(clientId, tuneCfg));
+			await this.exec(`chown -R postgres:postgres ${PGDATA}`);
+			await this.exec(`touch ${PGDATA}/recovery.signal`);
 
-		const pgStart = await this.exec(`su - postgres -c "pg_ctl -D ${PGDATA} -l /tmp/pg.log -o '-p ${PG_PORT} -k /tmp' start"`);
-		if (pgStart.exitCode !== 0) throw new Error(`pg_ctl restore failed`);
+			const pgStart = await this.exec(`su - postgres -c "pg_ctl -D ${PGDATA} -l /tmp/pg.log -o '-p ${PG_PORT} -k /tmp' start"`);
+			if (pgStart.exitCode !== 0) throw new Error(`pg_ctl restore failed`);
 
-		for (let i = 0; i < 60; i++) {
+			await this.ensureWSBridge(clientId).catch((e) =>
+				console.error(`[PodgresSandbox] ws bridge restore failed: ${e.message}`),
+			);
+
+			console.log(`[PodgresSandbox] Postgres restored from backup (tier=${this.tier})`);
+		}
+
+		// Wait for PG to accept connections + recovery to complete (single fast loop)
+		for (let i = 0; i < 100; i++) {
 			const ready = await this.exec(`su - postgres -c "pg_isready -h 127.0.0.1 -p ${PG_PORT} -q && echo ready || echo waiting"`);
-			if (ready.stdout.trim() === 'ready') break;
-			await new Promise((r) => setTimeout(r, 1000));
+			if (ready.stdout.trim() === 'ready') {
+				if (!justRestored) break;
+				const inRecovery = await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -tAc 'SELECT pg_is_in_recovery()' 2>/dev/null"`);
+				if (inRecovery.stdout.trim() === 'f') break;
+			}
+			await new Promise((r) => setTimeout(r, 200));
 		}
 
 		await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements;'"`);
@@ -420,12 +434,6 @@ exec /usr/local/bin/wal-g "$@"
 			const bLog = await this.exec('cat /tmp/bouncer.log');
 			console.error(`[PodgresSandbox] pgbouncer restore failed (exit=${bd.exitCode}): ${bLog.stdout || bd.stderr}`);
 		}
-
-		await this.ensureWSBridge(clientId).catch((e) =>
-			console.error(`[PodgresSandbox] ws bridge restore failed: ${e.message}`),
-		);
-
-		console.log(`[PodgresSandbox] Postgres restored from backup (tier=${this.tier})`);
 	}
 
 	private async validateRequestKey(request: Request): Promise<Response | null> {

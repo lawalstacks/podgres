@@ -192,12 +192,15 @@ This is a significant improvement over CSV parsing which flattens everything to 
 // 4. WAL-G backup-fetch PGDATA LATEST
 // 5. Write postgresql.conf (with recovery_target_action = promote) + recovery.signal + chown
 // 6. pg_ctl start — Postgres replays WAL in recovery mode
-// 7. Wait pg_isready (up to 60s for recovery)
-// 8. Postgres reaches end of WAL → auto-promotes to read-write
-//    (recovery_target_action = promote in postgresql.conf)
+// 7. Wait pg_isready (up to 20s with 200ms polling)
+// 8. Check pg_is_in_recovery() until it returns false
 // 9. Start PgBouncer
 // 10. Query API is live
 ```
+
+> **Recovery Optimization**: Single combined loop with 200ms polling (20s worst case) instead of two sequential loops (90s worst case). If PG was already running, breaks immediately with no wait.
+
+> **Schema Mismatch Retry**: If first query after wake fails with SQLSTATE 42703 (column missing) or 42P01 (table missing), auto-retries once after 2s delay.
 
 > **`recovery_target_action = promote`** is set in `postgresql.conf`. When Postgres finishes replaying WAL segments on cold start, it automatically promotes itself to read-write mode instead of staying in read-only recovery. Without this, the database is stuck read-only until manually promoted with `pg_ctl promote`.
 
@@ -576,7 +579,7 @@ Each client gets a dedicated Sandbox container + Postgres + PgBouncer + WAL-G. N
 |-------|------|--------|
 | **Alpha** | Core infrastructure (container, provisioning, HTTP API, R2 backup, tiers, auth) | ✅ Complete |
 | **Beta** | ORM compatibility (WebSocket, `@podgres/pg`, drizzle-kit, LISTEN/NOTIFY, recovery) | ✅ Complete |
-| **GA** | Developer experience (`@podgres/client`, docs, billing) | 🔜 In progress |
+| **GA** | Developer experience (`@podgres/client`, docs, billing) | ✅ In progress |
 | **Post-GA** | Extras (Outerbase, Prisma, Spectrum, branching, replicas) | 🔜 Future |
 
 ### Alpha — Core Infrastructure
@@ -606,19 +609,26 @@ Each client gets a dedicated Sandbox container + Postgres + PgBouncer + WAL-G. N
 | 16 | LISTEN/NOTIFY (pub/sub over WebSocket, 6/6 deliveries verified) | ✅ |
 | 17 | Read-only recovery fix (`recovery_target_action = promote`) | ✅ |
 | 18 | WS bypass PgBouncer (direct to Postgres for session support) | ✅ |
+| 19 | Recovery optimization (200ms polling, 20s worst case) | ✅ |
+| 20 | Schema mismatch retry (SQLSTATE 42703/42P01 auto-retry) | ✅ |
+| 21 | sql-bridge `rows.Err()` fix (INSERT/UPDATE/DELETE error handling) | ✅ |
 
 ### GA Launch — Developer Experience
 
 | # | What | Status |
 |---|---|---|
-| 19 | `@podgres/client` (lightweight HTTP SDK for Workers + Node.js) | 🔜 Next |
-| 20 | Quickstart docs (copy-paste for 3 access patterns) | 🔜 Next |
-| 21 | Analytics Engine metrics (platform-wide QPS/latency) | 🔜 Next |
+| 22 | `@podgres/client` (lightweight HTTP SDK for Workers + Node.js) | 🔜 Next |
+| 23 | Quickstart docs (copy-paste for 3 access patterns) | 🔜 Next |
+| 24 | Analytics Engine metrics (platform-wide QPS/latency) | 🔜 Next |
+| 25 | Drizzle demo app (full CRUD operations) | ✅ Complete |
+| 26 | Admin metrics API (platform-wide stats) | ✅ Complete |
+| 27 | Per-database metrics API | ✅ Complete |
+| 28 | Usage/billing API endpoint | ✅ Complete |
 
 ### Post-GA
 
 | # | What | Status |
 |---|---|---|
-| 22 | Outerbase Studio embed (web SQL editor) | 🔜 Future |
-| 23 | Prisma driver adapter | 🔜 Future |
-| 24 | Spectrum for direct psql | 🔜 On launch |
+| 29 | Outerbase Studio embed (web SQL editor) | 🔜 Future |
+| 30 | Prisma driver adapter | 🔜 Future |
+| 31 | Spectrum for direct psql | 🔜 On launch |

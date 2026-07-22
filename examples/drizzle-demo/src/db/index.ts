@@ -1,17 +1,17 @@
 import 'dotenv/config';
-import { Pool } from '@podgres/pg';
-import { drizzle } from 'drizzle-orm/node-postgres';
+import { Podgres } from '@podgres/client';
+import { drizzle } from 'drizzle-orm/pg-proxy';
 import { sql } from 'drizzle-orm';
 import * as schema from './schema';
 
-const pool = new Pool({
-  connectionString: process.env.PODGRES_URL,
-  max: 10,
-  idleTimeoutMillis: 30000,
-  connectionTimeoutMillis: 5000,
-});
+const client = new Podgres({ connectionString: process.env.PODGRES_URL!, endpoint: 'orm-proxy' });
 
-export const db = drizzle(pool, { schema });
+async function podgresQuery(sqlQuery: string, params: any[], method: string) {
+  const result = await client.query(sqlQuery, params, { method });
+  return { rows: result.rows };
+}
+
+export const db = drizzle(podgresQuery, { schema });
 
 export async function checkConnection(): Promise<boolean> {
   try {
@@ -24,5 +24,5 @@ export async function checkConnection(): Promise<boolean> {
 }
 
 export async function closePool() {
-  await pool.end();
+  // No persistent connection to close — HTTP is stateless
 }

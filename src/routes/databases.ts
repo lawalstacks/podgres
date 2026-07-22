@@ -233,4 +233,19 @@ app.delete('/databases/:clientId/api-keys/:keyId', async (c) => {
 	}
 });
 
+app.get('/databases/:clientId/usage', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const hours = c.req.query('hours') || '24';
+		const { stub } = await getSandboxStub(c.env, clientId);
+		const headers: Record<string, string> = {};
+		const auth = c.req.header('Authorization');
+		if (auth) headers['Authorization'] = auth;
+		const response = await stub.fetch(`http://do/usage?hours=${hours}`, { headers });
+		return response as any;
+	} catch (err: any) {
+		return c.json({ error: err.message }, 500);
+	}
+});
+
 export default app;

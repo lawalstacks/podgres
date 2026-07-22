@@ -2,7 +2,7 @@
   "name": "@podgres/drizzle-demo",
   "version": "1.0.0",
   "overrides": {
-    "pg": "npm:@podgres/pg@^0.1.0"
+    "pg": "npm:@podgres/pg@^0.3.0"
   },
   "scripts": {
     "dev": "tsx watch src/index.ts",
@@ -15,14 +15,16 @@
   },
   "dependencies": {
     "@hono/node-server": "^1.0.0",
-    "@podgres/pg": "file:../../packages/pg",
+    "@podgres/client": "^0.2.0",
     "dotenv": "^16.0.0",
     "drizzle-orm": "^0.45.2",
     "hono": "^4.12.0"
   },
   "devDependencies": {
+    "@podgres/pg": "^0.3.0",
     "@types/node": "^22.20.1",
     "drizzle-kit": "^0.30.0",
+    "pg": "npm:@podgres/pg@^0.3.0",
     "tsx": "^4.0.0",
     "typescript": "^5.0.0"
   }

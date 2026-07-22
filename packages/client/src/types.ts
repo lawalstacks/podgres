@@ -13,9 +13,11 @@ export interface QueryResult<T = any> {
 }
 
 export interface PodgresConfig {
-	databaseId: string;
-	apiKey: string;
+	databaseId?: string;
+	apiKey?: string;
 	baseUrl?: string;
+	connectionString?: string;
+	endpoint?: string;
 	timeout?: number;
 	retries?: number;
 	retryDelayMs?: number;

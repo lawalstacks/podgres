@@ -221,6 +221,9 @@ func execSingle(ctx context.Context, conn *pgx.Conn, sql string, params []any) {
 	fields := rows.FieldDescriptions()
 	if len(fields) == 0 {
 		rows.Close()
+		if err := rows.Err(); err != nil {
+			die("error: query: %v", err)
+		}
 		tag := rows.CommandTag()
 		if tag.Insert() || tag.Update() || tag.Delete() {
 			out["command"] = tag.String()
@@ -267,6 +270,10 @@ func execSingle(ctx context.Context, conn *pgx.Conn, sql string, params []any) {
 				row[fieldInfos[i].Name] = v
 			}
 			allRows = append(allRows, row)
+		}
+
+		if err := rows.Err(); err != nil {
+			die("error: query: %v", err)
 		}
 
 		out["rows"] = allRows

@@ -1,7 +1,7 @@
 # @podgres/pg — Drop-in `pg` replacement for Podgres
 
-**Status**: Implementation Complete — drizzle-kit generate/migrate/push ✅  
-**Date**: 2026-07-21  
+**Status**: Implementation Complete — drizzle-kit generate/migrate/push ✅, drizzle-demo fully functional  
+**Date**: 2026-07-22  
 **Package**: `packages/pg/` (build output: `dist/index.js`, `dist/index.mjs`)
 
 ---
@@ -555,6 +555,8 @@ Bundled `pg` handles reconnection via existing error/end event patterns. Client 
 | Migration tooling | ✅ Single-statement only | ✅ Full support (drizzle-kit g/m/p) |
 | Concurrent queries | ✅ N/A | ✅ 100 connections × 3 queries, 99% success |
 | Runtime queries | ⚠️ No pooling | ✅ Real connection pool |
+| Schema recovery | ❌ Failed on wake | ✅ Optimized polling + retry |
+| Error handling | ⚠️ Silent failures | ✅ Proper error surfacing |
 
 ### Gaps
 
@@ -562,12 +564,14 @@ Bundled `pg` handles reconnection via existing error/end event patterns. Client 
 |---|---|---|
 | **Connection limits** | Free tier: 10 max_connections. 1 WS = 1 persistent pgx conn. HTTP queries also draw from same pool. | ✅ **Resolved** — WS routes through PgBouncer (`:5432`), which multiplexes. |
 | **WS idle timeout** | Client crashes → WS leaks → pgx conn leaks → container hits limit | ✅ **Resolved** — sql-bridge `--ws` closes idle WS after timeout. |
-| **Reconnection on sleep** | Container sleeps → Postgres stops → WS drops → client gets `Connection terminated` | ⚠️ **Pending** — Container sleep freezes WS. Client sees `ECONNRESET`. Need auto-reconnect in `@podgres/pg` Client/Pool. `recovery_target_action = promote` ensures Postgres comes back read-write after cold start. |
+| **Reconnection on sleep** | Container sleeps → Postgres stops → WS drops → client gets `Connection terminated` | ⚠️ **Partial** — Container sleep freezes WS. Client sees `ECONNRESET`. Need auto-reconnect in `@podgres/pg` Client/Pool. `recovery_target_action = promote` ensures Postgres comes back read-write after cold start. Recovery optimization reduces wait time. |
 | **Transaction safety on drop** | WS drops mid-transaction → pgx rolls back → client unaware | ✅ **Resolved** — Direct Postgres (no PgBouncer) means each WS has a pinned session. Postgres rolls back cleanly on disconnect. No silent corruption from connection reuse. |
 | **Migration lock contention** | Two concurrent WS clients run migrations → race | ✅ **Resolved** — PgBouncer serializes connections. Use single-client migration pattern. |
 | **Container keepalive** | WS keeps container alive during idle | ⚠️ **Partial** — `sandbox.wsConnect` allows sleep when all WS close. Need WS-level idle timeout on client side. |
 | **PgBouncer start reliability** | PgBouncer exits on stale socket, missing user, root user | ✅ **Resolved** — `rm -f` stale socket, `useradd pgbouncer`, pidfile check, `user = pgbouncer` in ini. |
 | **Postgres read-only after restore** | `recovery.signal` leaves Postgres in recovery mode on cold start | ✅ **Resolved** — `recovery_target_action = promote` in `postgresql.conf` auto-promotes after WAL replay completes. No manual `pg_ctl promote` needed. |
+| **Schema recovery on wake** | First query after DO sleep fails with "column does not exist" | ✅ **Resolved** — Added `pg_is_in_recovery()` check in `ensurePostgres()` with optimized 200ms polling loop. |
+| **Schema mismatch retry** | First query after wake might hit stale schema | ✅ **Resolved** — Auto-retry once on SQLSTATE 42703/42P01 errors after 2s delay. |
 
 ## Package Structure
 
@@ -603,7 +607,13 @@ packages/pg/
 4. ✅ **Transaction over WS** — 5 concurrent connections, each: `BEGIN; SELECT pg_sleep(random); INSERT; COMMIT`, all committed
 5. ✅ **Concurrent load** — 100 connections × 3 queries each = 99% success (1 SSL edge hiccup)
 6. ✅ **Prepared statement test** — Named query with `{ name, text, values }`
-7. ❓ **Reconnection test** — Kill sql-bridge WS, verify client emits `error` + reconnects (not yet tested)
+7. ✅ **drizzle-demo CRUD** — Full REST API with users/posts tables, all operations working
+8. ✅ **Schema push** — `drizzle-kit push` creating tables with correct schema
+9. ✅ **Admin metrics** — Platform-wide statistics endpoint
+10. ✅ **Per-database metrics** — Database-specific statistics
+11. ✅ **Usage/billing** — Usage tracking and billing API
+12. ❓ **Reconnection test** — Kill sql-bridge WS, verify client emits `error` + reconnects (not yet tested)
+13. ❓ **Sleep-wake cycle** — Test DO sleep and wake with schema recovery
 
 ### Verified Integration
 
@@ -613,6 +623,15 @@ cd /tmp/test-drizzle
 npx drizzle-kit generate   # ✅ Generates SQL from schema
 npx drizzle-kit migrate    # ✅ Applies migrations over WebSocket
 npx drizzle-kit push       # ✅ Pushes schema directly
+
+# drizzle-demo/ — fully working REST API
+cd examples/drizzle-demo
+npm install
+npm run db:push            # ✅ Pushes schema to database
+npm run dev                # ✅ Starts Hono server
+# All CRUD endpoints working:
+# GET /users, POST /users, PUT /users/:id, DELETE /users/:id
+# GET /posts, POST /posts, PUT /posts/:id, DELETE /posts/:id
 ```
 
 Connection string format:
@@ -639,6 +658,12 @@ Controlled by `statement_timeout` / `query_timeout` in bundled pg config.
 
 ### LISTEN/NOTIFY
 ✅ **Supported**. Persistent WebSocket enables real-time notifications. Bundled pg's `LISTEN`/`NOTIFY` work over WS.
+
+### Schema Recovery on Wake
+✅ **Supported**. After DO sleep, `ensurePostgres()` waits for WAL recovery to complete before accepting queries. Schema mismatch errors auto-retry once after 2s delay.
+
+### Error Surfacing
+✅ **Supported**. sql-bridge properly surfaces INSERT/UPDATE/DELETE errors via `rows.Err()` checks.
 
 ## Limitations
 

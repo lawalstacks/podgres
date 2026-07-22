@@ -3225,7 +3225,6 @@ var init_socket = __esm({
         super(...arguments);
         this.ws = null;
         this.wsUrl = "";
-        this.apiKey = "";
         this.connecting = false;
         this.writable = false;
         this.destroyed = false;
@@ -3237,6 +3236,7 @@ var init_socket = __esm({
         this.wsUrl = config.url;
         this.connecting = true;
         this.writable = false;
+        this.destroyed = false;
         try {
           this.ws = new import_ws.default(config.url, {
             headers: { Authorization: `Bearer ${config.apiKey}` }
@@ -3254,6 +3254,7 @@ var init_socket = __esm({
         this.ws.on("open", () => {
           this.connecting = false;
           this.writable = true;
+          this.destroyed = false;
           this.emit("connect");
           callback?.();
         });
@@ -3266,19 +3267,28 @@ var init_socket = __esm({
         this.ws.on("close", () => {
           this.connecting = false;
           this.writable = false;
-          this.destroyed = true;
           this.emit("close");
         });
         return this;
       }
+      reconnect(callback) {
+        this.connect(0, "127.0.0.1", () => callback());
+      }
       write(buffer, encoding, callback) {
-        if (!this.ws || this.ws.readyState !== import_ws.default.OPEN) {
-          callback?.();
-          return false;
-        }
         const buf = typeof buffer === "string" ? Buffer.from(buffer, encoding || "utf-8") : buffer;
-        this.ws.send(buf, callback);
-        return true;
+        if (this.ws && this.ws.readyState === import_ws.default.OPEN) {
+          this.ws.send(buf, callback);
+          return true;
+        }
+        this.reconnect((err) => {
+          if (err) return callback?.(err);
+          if (this.ws && this.ws.readyState === import_ws.default.OPEN) {
+            this.ws.send(buf, callback);
+          } else {
+            callback?.(new Error("Reconnect failed"));
+          }
+        });
+        return false;
       }
       end(data, encoding, callback) {
         if (data) {

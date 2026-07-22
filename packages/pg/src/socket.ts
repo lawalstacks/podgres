@@ -22,7 +22,6 @@ export function getWSConfig(): { url: string; apiKey: string } {
 export class Socket extends EventEmitter {
 	private ws: WebSocket | null = null;
 	private wsUrl: string = '';
-	private apiKey: string = '';
 
 	connecting: boolean = false;
 	writable: boolean = false;
@@ -37,6 +36,7 @@ export class Socket extends EventEmitter {
 
 		this.connecting = true;
 		this.writable = false;
+		this.destroyed = false;
 
 		try {
 			this.ws = new WebSocket(config.url, {
@@ -57,6 +57,7 @@ export class Socket extends EventEmitter {
 		this.ws.on('open', () => {
 			this.connecting = false;
 			this.writable = true;
+			this.destroyed = false;
 			this.emit('connect');
 			callback?.();
 		});
@@ -72,24 +73,36 @@ export class Socket extends EventEmitter {
 		this.ws.on('close', () => {
 			this.connecting = false;
 			this.writable = false;
-			this.destroyed = true;
 			this.emit('close');
 		});
 
 		return this;
 	}
 
+	private reconnect(callback: (err?: Error) => void): void {
+		this.connect(0, '127.0.0.1', () => callback());
+	}
+
 	write(buffer: Buffer | string, encoding?: string, callback?: (err?: Error) => void): boolean;
 	write(buffer: Buffer | string, cb?: (err?: Error) => void): boolean;
 	write(buffer: Buffer | string, encoding?: any, callback?: any): boolean {
-		if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-			callback?.();
-			return false;
+		const buf = typeof buffer === 'string' ? Buffer.from(buffer, encoding || 'utf-8') : buffer;
+
+		if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+			this.ws.send(buf, callback);
+			return true;
 		}
 
-		const buf = typeof buffer === 'string' ? Buffer.from(buffer, encoding || 'utf-8') : buffer;
-		this.ws.send(buf, callback);
-		return true;
+		// Socket dead — reconnect and retry once
+		this.reconnect((err) => {
+			if (err) return callback?.(err);
+			if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+				this.ws.send(buf, callback);
+			} else {
+				callback?.(new Error('Reconnect failed'));
+			}
+		});
+		return false;
 	}
 
 	end(data?: Buffer | string, encoding?: string, callback?: () => void): void {

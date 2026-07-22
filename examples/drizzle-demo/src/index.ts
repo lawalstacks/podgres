@@ -3,7 +3,7 @@ import { Hono } from 'hono';
 import { logger } from 'hono/logger';
 import { cors } from 'hono/cors';
 import { serve } from '@hono/node-server';
-import { db, checkConnection, closePool } from './db/index';
+import { db, checkConnection } from './db/index';
 import { users, posts } from './db/schema';
 import { eq } from 'drizzle-orm';
 
@@ -55,10 +55,35 @@ app.get('/posts', async (c) => {
   return c.json({ posts: allPosts });
 });
 
+app.get('/posts/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  const [post] = await db.select().from(posts).where(eq(posts.id, id));
+  if (!post) return c.json({ error: 'Not found' }, 404);
+  return c.json({ post });
+});
+
 app.post('/posts', async (c) => {
   const body = await c.req.json();
   const [post] = await db.insert(posts).values(body).returning();
   return c.json({ post }, 201);
+});
+
+app.put('/posts/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  const body = await c.req.json();
+  const [post] = await db.update(posts)
+    .set({ ...body, updatedAt: new Date() })
+    .where(eq(posts.id, id))
+    .returning();
+  if (!post) return c.json({ error: 'Not found' }, 404);
+  return c.json({ post });
+});
+
+app.delete('/posts/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  const [post] = await db.delete(posts).where(eq(posts.id, id)).returning();
+  if (!post) return c.json({ error: 'Not found' }, 404);
+  return c.json({ message: 'Deleted' });
 });
 
 const port = Number(process.env.PORT) || 3000;
@@ -77,13 +102,3 @@ async function start() {
 }
 
 start();
-
-process.on('SIGINT', async () => {
-  await closePool();
-  process.exit(0);
-});
-
-process.on('SIGTERM', async () => {
-  await closePool();
-  process.exit(0);
-});
