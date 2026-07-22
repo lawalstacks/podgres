@@ -41,15 +41,9 @@ export async function generate(config: PodgresConfig): Promise<GenerateResult> {
 }
 
 function generatePrisma(cwd: string, migrationsDir: string): string {
-  const existingMigrations = existsSync(migrationsDir)
-    ? readdirSync(migrationsDir).filter(f => f !== '.' && f !== '..')
-    : [];
-
-  const fromFlag = existingMigrations.length > 0
-    ? `--from-migrations ${migrationsDir}`
-    : '--from-empty';
-
-  const cmd = `npx prisma migrate diff ${fromFlag} --to-schema-datamodel prisma/schema.prisma --script`;
+  // Generate full schema SQL (from-empty mode)
+  // For incremental diffs, use "npx prisma migrate dev" locally with a shadow database
+  const cmd = `npx prisma migrate diff --from-empty --to-schema-datamodel prisma/schema.prisma --script`;
 
   try {
     return execSync(cmd, { cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] });
