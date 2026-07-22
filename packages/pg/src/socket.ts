@@ -6,6 +6,8 @@ import { EventEmitter } from 'events';
 import WebSocket from 'ws';
 
 const WS_CONFIG: { url?: string; apiKey?: string } = {};
+const MAX_RETRIES = 3;
+const RETRY_BASE_DELAY_MS = 500;
 
 export function setWSConfig(url: string, apiKey: string): void {
 	WS_CONFIG.url = url;
@@ -22,6 +24,7 @@ export function getWSConfig(): { url: string; apiKey: string } {
 export class Socket extends EventEmitter {
 	private ws: WebSocket | null = null;
 	private wsUrl: string = '';
+	private retryCount = 0;
 
 	connecting: boolean = false;
 	writable: boolean = false;
@@ -33,14 +36,20 @@ export class Socket extends EventEmitter {
 	connect(port: number, host: string, callback?: () => void): this {
 		const config = getWSConfig();
 		this.wsUrl = config.url;
+		this.retryCount = 0;
 
 		this.connecting = true;
 		this.writable = false;
 		this.destroyed = false;
 
+		this.openWebSocket(config.url, config.apiKey, callback);
+		return this;
+	}
+
+	private openWebSocket(url: string, apiKey: string, callback?: () => void): void {
 		try {
-			this.ws = new WebSocket(config.url, {
-				headers: { Authorization: `Bearer ${config.apiKey}` },
+			this.ws = new WebSocket(url, {
+				headers: { Authorization: `Bearer ${apiKey}` },
 			});
 		} catch (err: any) {
 			this.destroyed = true;
@@ -49,7 +58,7 @@ export class Socket extends EventEmitter {
 				this.emit('error', err);
 				callback?.();
 			});
-			return this;
+			return;
 		}
 
 		this.ws.binaryType = 'nodebuffer';
@@ -58,6 +67,7 @@ export class Socket extends EventEmitter {
 			this.connecting = false;
 			this.writable = true;
 			this.destroyed = false;
+			this.retryCount = 0;
 			this.emit('connect');
 			callback?.();
 		});
@@ -67,6 +77,16 @@ export class Socket extends EventEmitter {
 		});
 
 		this.ws.on('error', (err: Error) => {
+			// On connection error, retry with backoff (handles cold start wake)
+			if (this.connecting && this.retryCount < MAX_RETRIES) {
+				this.retryCount++;
+				const delay = RETRY_BASE_DELAY_MS * Math.pow(2, this.retryCount - 1);
+				console.log(`[Podgres Socket] connection failed, retrying in ${delay}ms (${this.retryCount}/${MAX_RETRIES})...`);
+				this.ws?.removeAllListeners();
+				this.ws = null;
+				setTimeout(() => this.openWebSocket(url, apiKey, callback), delay);
+				return;
+			}
 			this.emit('error', err);
 		});
 
@@ -75,8 +95,6 @@ export class Socket extends EventEmitter {
 			this.writable = false;
 			this.emit('close');
 		});
-
-		return this;
 	}
 
 	private reconnect(callback: (err?: Error) => void): void {

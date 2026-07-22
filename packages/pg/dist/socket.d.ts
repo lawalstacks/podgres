@@ -7,12 +7,14 @@ export declare function getWSConfig(): {
 export declare class Socket extends EventEmitter {
     private ws;
     private wsUrl;
+    private retryCount;
     connecting: boolean;
     writable: boolean;
     destroyed: boolean;
     readable: boolean;
     allowHalfOpen: boolean;
     connect(port: number, host: string, callback?: () => void): this;
+    private openWebSocket;
     private reconnect;
     write(buffer: Buffer | string, encoding?: string, callback?: (err?: Error) => void): boolean;
     write(buffer: Buffer | string, cb?: (err?: Error) => void): boolean;

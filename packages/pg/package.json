@@ -1,6 +1,6 @@
 {
 	"name": "@podgres/pg",
-	"version": "0.3.0",
+	"version": "0.3.1",
 	"description": "Drop-in pg replacement for Podgres — WebSocket transport for Postgres at the edge",
 	"main": "./dist/index.js",
 	"module": "./dist/index.mjs",

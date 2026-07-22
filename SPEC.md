@@ -632,3 +632,70 @@ Each client gets a dedicated Sandbox container + Postgres + PgBouncer + WAL-G. N
 | 29 | Outerbase Studio embed (web SQL editor) | 🔜 Future |
 | 30 | Prisma driver adapter | 🔜 Future |
 | 31 | Spectrum for direct psql | 🔜 On launch |
+
+---
+
+## Architecture Decision: Cloudflare Komodo UI + React Router v7
+
+**Date**: 2026-07-22
+**Decision**: Use Cloudflare Komodo UI for user-facing dashboard components, built with React Router v7.
+
+### Why Komodo UI
+
+- **Cloudflare-native**: First-party Cloudflare component library, tight integration with Cloudflare's design language
+- **Works with Workers**: Designed to run on Cloudflare Workers/Pages (same runtime as Podgres control plane)
+- **React Router v7**: File-based routing with SSR/SSG support, loaders, actions — ideal for the dashboard's data-heavy pages (database list, metrics, logs)
+
+### What Komodo UI provides
+
+- Pre-built components: tables, forms, cards, modals, toasts, navigation
+- Consistent with Cloudflare dashboard styling
+- Accessible (ARIA-compliant)
+- Dark/light theme support
+
+### Implementation plan
+
+- Dashboard at `podgres.lawalqozim.workers.dev/dashboard` (or subdomain)
+- Pages: database list, database detail (connection info, metrics, queries), settings, billing
+- Uses `@podgres/client` for API calls from the dashboard Worker
+- React Router v7 for routing, Cloudflare Workers adapter for deployment
+
+---
+
+## pgBackRest Migration — Complete
+
+**Date**: 2026-07-22
+
+Replaced WAL-G with pgBackRest for backup/restore. Key fixes applied during implementation:
+
+| Issue | Root Cause | Fix |
+|-------|-----------|-----|
+| Error 056: unable to find primary cluster | pgBackRest couldn't find PostgreSQL socket | Added `pg1-socket-path=/tmp` to stanza config |
+| Error 056: role "root" does not exist | pgBackRest connected as root (default) | Added `pg1-user=postgres` to stanza config |
+| Error 082: WAL not archived (Permission denied) | `archive-push` runs as postgres but config owned by root | `chown postgres:postgres pgbackrest.conf` |
+| Error 041: `/tmp/pgbackrest/podgres.stop` Permission denied | Default lock-path `/tmp/pgbackrest/` owned by root | Added `lock-path=/var/spool/pgbackrest` to global config |
+| Error 056 on destroy | `handleDestroy` didn't call `setupPgBackRestConfig` | Added config setup before pgbackrest commands |
+| stanza-create files owned by root | `stanza-create` runs as root, creates files in `/var/lib/pgbackrest` | Re-chown after stanza-create: `chown -R postgres:postgres /var/lib/pgbackrest` |
+| drizzle-kit push fails | `pg_stat_statements` creates views in `public` schema | Install extension in `pg_stat_statements_schema`, add to user `search_path` |
+
+### Benchmark Results
+
+**Test database:** `test-drizzle` (users + posts tables)
+
+| Metric | WAL-G | pgBackRest | Improvement |
+|--------|-------|------------|-------------|
+| Cold start time | ~21s | **9.3s** | **56% faster** |
+| Backup type | Full + WAL replay | Delta restore | Only changed files |
+| Compression | lz4 | zstd (level 3) | Better ratio |
+| Data integrity | ✅ | ✅ | Timestamps, relations preserved |
+
+### Transport Benchmark (HTTP Proxy vs Pool WebSocket)
+
+| Metric | HTTP Proxy | Pool (WebSocket) |
+|--------|-----------|-----------------|
+| Cold start | 9.3s | ~1.7s (HTTP wake) + WS connect |
+| Warm query | < 10ms | 304ms first, < 10ms after |
+| Transactions | ❌ | ✅ |
+| Best for | Serverless/edge | Traditional server |
+
+See `PGBACKREST_SPEC.md` for full transport benchmark details.

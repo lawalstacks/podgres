@@ -3211,13 +3211,15 @@ function isIP(input) {
   if (/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(input)) return 4;
   return 0;
 }
-var import_events, import_ws, WS_CONFIG, _Socket, Socket, socket_default;
+var import_events, import_ws, WS_CONFIG, MAX_RETRIES, RETRY_BASE_DELAY_MS, _Socket, Socket, socket_default;
 var init_socket = __esm({
   "src/socket.ts"() {
     "use strict";
     import_events = require("events");
     import_ws = __toESM(require("ws"));
     WS_CONFIG = {};
+    MAX_RETRIES = 3;
+    RETRY_BASE_DELAY_MS = 500;
     __name(setWSConfig, "setWSConfig");
     __name(getWSConfig, "getWSConfig");
     _Socket = class _Socket extends import_events.EventEmitter {
@@ -3225,6 +3227,7 @@ var init_socket = __esm({
         super(...arguments);
         this.ws = null;
         this.wsUrl = "";
+        this.retryCount = 0;
         this.connecting = false;
         this.writable = false;
         this.destroyed = false;
@@ -3234,12 +3237,17 @@ var init_socket = __esm({
       connect(port, host, callback) {
         const config = getWSConfig();
         this.wsUrl = config.url;
+        this.retryCount = 0;
         this.connecting = true;
         this.writable = false;
         this.destroyed = false;
+        this.openWebSocket(config.url, config.apiKey, callback);
+        return this;
+      }
+      openWebSocket(url, apiKey, callback) {
         try {
-          this.ws = new import_ws.default(config.url, {
-            headers: { Authorization: `Bearer ${config.apiKey}` }
+          this.ws = new import_ws.default(url, {
+            headers: { Authorization: `Bearer ${apiKey}` }
           });
         } catch (err) {
           this.destroyed = true;
@@ -3248,13 +3256,14 @@ var init_socket = __esm({
             this.emit("error", err);
             callback?.();
           });
-          return this;
+          return;
         }
         this.ws.binaryType = "nodebuffer";
         this.ws.on("open", () => {
           this.connecting = false;
           this.writable = true;
           this.destroyed = false;
+          this.retryCount = 0;
           this.emit("connect");
           callback?.();
         });
@@ -3262,6 +3271,15 @@ var init_socket = __esm({
           this.emit("data", data);
         });
         this.ws.on("error", (err) => {
+          if (this.connecting && this.retryCount < MAX_RETRIES) {
+            this.retryCount++;
+            const delay = RETRY_BASE_DELAY_MS * Math.pow(2, this.retryCount - 1);
+            console.log(`[Podgres Socket] connection failed, retrying in ${delay}ms (${this.retryCount}/${MAX_RETRIES})...`);
+            this.ws?.removeAllListeners();
+            this.ws = null;
+            setTimeout(() => this.openWebSocket(url, apiKey, callback), delay);
+            return;
+          }
           this.emit("error", err);
         });
         this.ws.on("close", () => {
@@ -3269,7 +3287,6 @@ var init_socket = __esm({
           this.writable = false;
           this.emit("close");
         });
-        return this;
       }
       reconnect(callback) {
         this.connect(0, "127.0.0.1", () => callback());

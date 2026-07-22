@@ -1,5 +1,5 @@
 {
-  "id": "9cb620d0-9b07-4ee1-b3c9-9018887d7c8c",
+  "id": "61ac6864-19e1-49b3-b74d-ea90ec8f73cc",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -56,7 +56,7 @@
           "name": "slug",
           "type": "text",
           "primaryKey": false,
-          "notNull": true
+          "notNull": false
         },
         "excerpt": {
           "name": "excerpt",

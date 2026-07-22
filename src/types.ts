@@ -14,6 +14,7 @@ export interface Env {
 	PODGRES_SANDBOX_BUSINESS: DurableObjectNamespace;
 	PODGRES_SANDBOX_ENTERPRISE: DurableObjectNamespace;
 	CF_ACCOUNT_ID: string;
+	WORKER_URL?: string;
 	CLOUDFLARE_API_TOKEN: string;
 	CLOUDFLARE_TUNNEL_ACCOUNT_ID: string;
 	CLOUDFLARE_ZONE_ID: string;

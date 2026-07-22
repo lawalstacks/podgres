@@ -374,13 +374,134 @@ If pgBackRest causes issues:
 
 ---
 
+## Implementation Complete
+
+### Files Changed
+
+1. **Dockerfile** — Replaced WAL-G with pgBackRest
+2. **PodgresSandbox.ts** — All WAL-G calls replaced with pgBackRest
+
+### Key Changes
+
+| Component | Before | After |
+|-----------|--------|-------|
+| Backup tool | WAL-G | pgBackRest |
+| Compression | lz4 | zstd |
+| Restore | Sequential | Parallel (process-max=2) |
+| Delta restore | No | Yes |
+| File bundling | No | Yes |
+| Async WAL | No | Yes |
+
+### Migration
+
+- New databases use pgBackRest from day one
+- Existing WAL-G databases have automatic fallback
+- After first restore from WAL-G, takes pgBackRest backup for future
+
 ## Timeline
 
-| Task | Time |
-|------|------|
-| Dockerfile changes | 1 hour |
-| Config generation | 1 hour |
-| Backup/restore logic | 2 hours |
-| Migration logic | 1 hour |
-| Testing | 2 hours |
-| **Total** | **7 hours** |
+| Task | Time | Status |
+|------|------|--------|
+| Dockerfile changes | 1 hour | ✅ Done |
+| Config generation | 1 hour | ✅ Done |
+| Backup/restore logic | 2 hours | ✅ Done |
+| Migration logic | 1 hour | ✅ Done |
+| Testing | 2 hours | ✅ Done |
+| **Total** | **7 hours** | **7 hours done** |
+
+---
+
+## Benchmark Results
+
+**Test database:** `test-drizzle` (users + posts tables, 1 user row)
+
+### Cold Start (stop → query)
+
+| Metric | WAL-G | pgBackRest | Improvement |
+|--------|-------|------------|-------------|
+| Cold start time | ~21s | **9.3s** | **56% faster** |
+| Backup type | Full + WAL replay | Delta restore | Only changed files |
+| Compression | lz4 | zstd (level 3) | Better ratio |
+| Data integrity | ✅ | ✅ | Timestamps, relations preserved |
+
+### Cold Start Breakdown (pgBackRest)
+
+| Phase | Approx Time |
+|-------|-------------|
+| DO wake + container start | ~2-3s |
+| pgBackRest delta restore | ~2-3s |
+| PostgreSQL startup | ~2-3s |
+| Query execution | ~0.1s |
+| **Total** | **~9.3s** |
+
+### Bugs Fixed During Testing
+
+1. `pg1-socket-path=/tmp` — PostgreSQL socket at `/tmp` not `/var/run/postgresql/`
+2. `pg1-user=postgres` — pgBackRest runs as root but PG has no `root` role
+3. `chown postgres:postgres pgbackrest.conf` — archive_command needs config read access
+4. `lock-path=/var/spool/pgbackrest` — default `/tmp/pgbackrest/` owned by root
+5. `handleDestroy` now calls `setupPgBackRestConfig` before pgbackrest
+6. Post-stanza-create `chown -R postgres:postgres /var/lib/pgbackrest`
+7. `pg_stat_statements` installed in `pg_stat_statements_schema` (not `public`) to avoid drizzle-kit push conflicts
+8. Metrics query updated to use schema-qualified `pg_stat_statements_schema.pg_stat_statements`
+
+---
+
+## Transport Benchmark: HTTP Proxy vs Pool (WebSocket)
+
+**Test database:** `test-drizzle` (users + posts tables)
+**Drizzle ORM** with `@podgres/client` (HTTP) vs `@podgres/pg` Pool (WebSocket)
+
+### Architecture
+
+```
+HTTP Proxy:  Drizzle → @podgres/client → POST /v1/databases/:id/orm-proxy → Worker → PG
+Pool:        Drizzle → @podgres/pg Pool → WSS /v1/databases/:id/ws → Worker → PG
+```
+
+### Cold Start Comparison
+
+| Metric | HTTP Proxy | Pool (WebSocket) |
+|--------|-----------|-----------------|
+| Cold start (stop → query) | **9.3s** | **~1.7s** (HTTP wake) + WS connect |
+| First warm query | < 10ms | **304ms** (WS handshake overhead) |
+| Subsequent warm queries | < 10ms | < 10ms |
+| Connection model | Stateless per request | Persistent WebSocket |
+| Transactions | ❌ No | ✅ Yes |
+| Prepared statements | ❌ No | ✅ Yes |
+| Streaming results | ❌ No | ✅ Yes |
+
+### Pool Cold Start Behavior
+
+The Pool approach has a quirk: the first HTTP request wakes the DB, but the Pool's WebSocket connection isn't established until the server starts. This means:
+
+1. Server starts → `checkConnection()` fails (DB sleeping)
+2. DB wakes from first HTTP request → Pool connects
+3. Subsequent requests use persistent WebSocket
+
+**Workaround:** Wake DB via HTTP first, then start Pool server. Or add retry logic to `checkConnection()`.
+
+### When to Use Each
+
+| Use Case | Recommended |
+|----------|-------------|
+| Serverless/edge functions | HTTP Proxy |
+| Traditional server | Pool (WebSocket) |
+| Cold start critical | HTTP Proxy |
+| Full ORM features (transactions) | Pool |
+| Simple CRUD queries | HTTP Proxy |
+| Complex queries / joins | Pool |
+
+### Raw Numbers (curl timing)
+
+```
+HTTP Proxy (cold start):
+  POST /users: 8.6s total, 0.02s query
+  GET /users:  1.3s total, 0.03s query
+
+Pool (warm DB):
+  POST /users: 9ms total (0.009s)
+  GET /users:  304ms first, < 10ms after
+  POST /posts: 5ms total
+  GET /posts:  7ms total
+```

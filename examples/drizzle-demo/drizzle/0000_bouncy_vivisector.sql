@@ -6,7 +6,7 @@ CREATE TABLE "posts" (
 	"author_id" integer,
 	"tags" text,
 	"view_count" integer DEFAULT 0 NOT NULL,
-	"slug" text NOT NULL,
+	"slug" text,
 	"excerpt" text,
 	"created_at" timestamp DEFAULT now() NOT NULL,
 	"updated_at" timestamp DEFAULT now() NOT NULL,
