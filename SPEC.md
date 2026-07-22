@@ -26,7 +26,7 @@ Cloudflare's edge only forwards HTTP/HTTPS on free plans. Direct TCP (psql) requ
 ```
                             Cloudflare Edge
 ┌────────────────────────────────────────────────────────────────────────────┐
-│  User's App / drizzle-kit / TypeORM / curl                                │
+│  User's App / drizzle-kit / Prisma / TypeORM / curl                           │
 │  ┌────────────────────────────────────────────────────────────────┐       │
 │  │ HTTP: POST /query { sql, params }                             │       │
 │  │  WS:  wss://.../v1/databases/:id/ws  (pg wire protocol)      │       │
@@ -469,7 +469,7 @@ postgresql://podgres:POD_V1_API_KEY@podgres.YOUR_WORKER.workers.dev:443/DATABASE
 | **TypeORM** | 🔜 Untested | Should work via pg driver swap |
 | **Sequelize** | 🔜 Untested | Should work via pg driver swap |
 | **Knex** | 🔜 Untested | Should work via pg driver swap |
-| **Prisma** | ❌ Not supported | Prisma uses its own engine, not `pg` |
+| **Prisma** | ✅ Working | `PrismaPg` adapter + `@podgres/pg` via npm override (Pool WS) |
 | **psql** | ❌ Needs Spectrum ($25/mo) | Direct TCP not available on free edge |
 
 ### How it works
@@ -488,9 +488,173 @@ drizzle-kit → require('pg') → @podgres/pg (via overrides)
 
 No per-ORM adapter needed. The pg wire protocol is the universal interface.
 
+### Prisma Support (v2)
+
+Prisma uses its own query engine, not `pg` directly. However, `@prisma/adapter-pg` accepts a `pg.Pool` or `pg.PoolConfig` and delegates queries through it. With the npm override, Prisma's adapter uses `@podgres/pg` Pool for WebSocket transport.
+
+**Key gotcha:** `instanceof pg.Pool` fails across npm override boundaries — the adapter's `pg2.Pool` and our `@podgres/pg` Pool resolve from different module paths. Passing a Pool instance to `PrismaPg` causes the adapter to treat it as a config object and create a broken pool.
+
+**Solution:** Pass a connection string config (not a Pool instance) to `PrismaPg`:
+```typescript
+const adapter = new PrismaPg({
+  connectionString: process.env.DATABASE_URL!,
+});
+```
+
+**Schema push:** Prisma's schema engine is a native binary that connects via raw TCP — it can't use our WebSocket transport. Schema must be applied via the HTTP query endpoint using `prisma migrate diff --from-empty --to-schema-datamodel prisma/schema.prisma --script` to generate SQL.
+
+**Setup:**
+```json
+{
+  "overrides": { "pg": "npm:@podgres/pg@^0.3.1" }
+}
+```
+```typescript
+import { PrismaPg } from '@prisma/adapter-pg';
+import { PrismaClient } from '@prisma/client';
+
+const adapter = new PrismaPg({ connectionString: process.env.DATABASE_URL! });
+const prisma = new PrismaClient({ adapter });
+```
+
+### Prisma Cold Start Benchmark
+
+**Test database:** `test-prisma` (users + posts, pgBackRest backup)
+
+| Metric | Value |
+|--------|-------|
+| Cold start (stop → query) | **10.7s** |
+| Warm query (GET /users) | 0.4s |
+| Warm create (POST /users) | 0.2s |
+| First query after idle | 2.0-3.6s (pool reconnection) |
+
+### Prisma Concurrent Benchmark (100 swarm)
+
+| Concurrency | Time | Throughput | Success |
+|---|---|---|---|
+| 10 (warm) | 431ms | 23.2 req/s | 100% |
+| 25 | 1.4s | 18.2 req/s | 96% |
+| 50 | 3.8s | 13.3 req/s | 100% |
+| 100 | 4.8s | 21.0 req/s | 99% |
+
+The ~1% failure rate is cold WS connection retries (handled by `@podgres/pg` retry logic).
+
 ---
 
-## 10. Storage Schema
+## 10. TCP-to-WebSocket Bridge (Prisma CLI)
+
+Prisma's schema engine (`prisma db push`, `prisma migrate dev`) is a native Rust binary that connects to PostgreSQL via raw TCP. It cannot use our WebSocket transport. This breaks all schema management commands.
+
+### Solution: Local TCP→WebSocket Proxy
+
+A lightweight Node.js TCP server that listens on `localhost:5432` (or configurable port) and forwards PostgreSQL wire protocol traffic over WebSocket to Podgres.
+
+```
+Prisma CLI (schema-engine)
+  → TCP connect to localhost:5432
+  → Bridge (Node.js net.Server)
+  → WebSocket to podgres.lawalqozim.workers.dev/v1/databases/:id/ws
+  → Worker → sql-bridge → PostgreSQL
+```
+
+This is the reverse of `@podgres/pg`: where `@podgres/pg` replaces `net.Socket` with WebSocket on the client side, the bridge accepts TCP on the server side and forwards over WebSocket.
+
+### What becomes possible
+
+| Command | Without Bridge | With Bridge |
+|---------|---------------|-------------|
+| `prisma db push` | ❌ TCP timeout | ✅ |
+| `prisma migrate dev` | ❌ TCP timeout | ✅ |
+| `prisma migrate deploy` | ❌ TCP timeout | ✅ |
+| `prisma migrate status` | ❌ TCP timeout | ✅ |
+| `prisma db seed` | ❌ TCP timeout | ✅ |
+| `prisma studio` | ❌ TCP timeout | ✅ |
+| `psql` | ❌ TCP timeout | ✅ |
+
+### Architecture
+
+```
+┌─────────────────────────────────────────────────┐
+│  User's machine                                  │
+│                                                  │
+│  prisma db push ──TCP──→ Bridge (:5432)          │
+│  psql          ──TCP──→ Bridge (:5432)          │
+│                              │                   │
+│                         WebSocket                │
+│                              │                   │
+└──────────────────────────────┼───────────────────┘
+                               │
+                          Podgres Worker
+                               │
+                          sql-bridge
+                               │
+                          PostgreSQL
+```
+
+### Implementation
+
+```typescript
+// packages/bridge/src/index.ts
+import * as net from 'net';
+import WebSocket from 'ws';
+
+const PORT = parseInt(process.env.BRIDGE_PORT || '5432');
+const PODGRES_URL = process.env.PODGRES_URL!; // wss://.../v1/databases/:id/ws
+const API_KEY = process.env.PODGRES_API_KEY!;
+
+const server = net.createServer((tcpSocket) => {
+  const ws = new WebSocket(PODGRES_URL, {
+    headers: { Authorization: `Bearer ${API_KEY}` },
+  });
+
+  ws.on('open', () => {
+    // Forward TCP → WS
+    tcpSocket.on('data', (data) => {
+      if (ws.readyState === WebSocket.OPEN) ws.send(data);
+    });
+    // Forward WS → TCP
+    ws.on('message', (data) => {
+      tcpSocket.write(data as Buffer);
+    });
+  });
+
+  ws.on('close', () => tcpSocket.destroy());
+  tcpSocket.on('close', () => ws.close());
+  ws.on('error', () => tcpSocket.destroy());
+  tcpSocket.on('error', () => ws.close());
+});
+
+server.listen(PORT, () => {
+  console.log(`Podgres bridge listening on localhost:${PORT}`);
+});
+```
+
+### Usage
+
+```bash
+# Start bridge
+PODGRES_URL=wss://podgres.lawalqozim.workers.dev/v1/databases/test-prisma/ws \
+PODGRES_API_KEY=pod_v1_R75b... \
+npx podgres-bridge
+
+# In another terminal — Prisma works transparently
+DATABASE_URL=postgres://podgres:pod_v1_R75b...@localhost:5432/test-prisma \
+npx prisma db push
+```
+
+### Connection String Rewriting
+
+The bridge rewrites the connection string to point at localhost:
+```
+Original:  postgres://podgres:pod_v1_...@podgres.lawalqozim.workers.dev/test-prisma
+Rewritten: postgres://podgres:pod_v1_...@localhost:5432/test-prisma
+```
+
+The bridge extracts the database ID from the original hostname/path and uses it to construct the WebSocket URL.
+
+---
+
+## 12. Storage Schema
 
 ```typescript
 export const databases = sqliteTable('databases', {
@@ -509,7 +673,7 @@ export const databases = sqliteTable('databases', {
 
 ---
 
-## 11. Extensions
+## 13. Extensions
 
 All extensions verified working on `standard-1` (PostgreSQL 16.14, Ubuntu 22.04 jammy, PGDG apt repo):
 
@@ -541,7 +705,7 @@ All extensions verified working on `standard-1` (PostgreSQL 16.14, Ubuntu 22.04 
 
 ---
 
-## 12. Tier Architecture
+## 14. Tier Architecture
 
 ### 12.1 Instance Types
 
@@ -571,7 +735,7 @@ Each client gets a dedicated Sandbox container + Postgres + PgBouncer + WAL-G. N
 
 ---
 
-## 13. Production Readiness
+## 15. Production Readiness
 
 ### Phase Summary
 
@@ -617,7 +781,7 @@ Each client gets a dedicated Sandbox container + Postgres + PgBouncer + WAL-G. N
 
 | # | What | Status |
 |---|---|---|
-| 22 | `@podgres/client` (lightweight HTTP SDK for Workers + Node.js) | 🔜 Next |
+| 22 | `@podgres/client` (lightweight HTTP SDK for Workers + Node.js) | ✅ Complete |
 | 23 | Quickstart docs (copy-paste for 3 access patterns) | 🔜 Next |
 | 24 | Analytics Engine metrics (platform-wide QPS/latency) | 🔜 Next |
 | 25 | Drizzle demo app (full CRUD operations) | ✅ Complete |
@@ -630,8 +794,10 @@ Each client gets a dedicated Sandbox container + Postgres + PgBouncer + WAL-G. N
 | # | What | Status |
 |---|---|---|
 | 29 | Outerbase Studio embed (web SQL editor) | 🔜 Future |
-| 30 | Prisma driver adapter | 🔜 Future |
-| 31 | Spectrum for direct psql | 🔜 On launch |
+| 30 | Prisma driver adapter (`@prisma/adapter-pg` + `@podgres/pg`) | ✅ Complete |
+| 31 | Prisma demo app (full CRUD, Pool over WebSocket) | ✅ Complete |
+| 32 | TCP-to-WebSocket bridge (Prisma CLI support) | 🔜 Next |
+| 33 | Spectrum for direct psql | 🔜 On launch |
 
 ---
 
