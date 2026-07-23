@@ -163,7 +163,7 @@ export class PodgresSandboxBase extends Sandbox {
 			if (url.pathname === '/stop' && request.method === 'POST') {
 				const clientId = (await this.doState.storage.get<any>('provision_config'))?.clientId;
 				if (clientId) await this.setupPgBackRestConfig(clientId);
-				await this.exec(`pgbackrest --stanza=podgres --type=diff backup`).catch(() => {});
+				await this.exec(`pgbackrest --stanza=podgres --type=diff backup`).catch(() => { });
 				const r = Response.json({ status: 'stopped' });
 				this.doState.waitUntil(this.destroy());
 				return r;
@@ -361,9 +361,9 @@ export class PodgresSandboxBase extends Sandbox {
 
 			if (!hasBackup) {
 				await this.createQueryUser(dbPassword);
-await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -c 'CREATE SCHEMA IF NOT EXISTS pg_stat_statements_schema; CREATE EXTENSION IF NOT EXISTS pg_stat_statements SCHEMA pg_stat_statements_schema;'"`);
+				await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -c 'CREATE SCHEMA IF NOT EXISTS pg_stat_statements_schema; CREATE EXTENSION IF NOT EXISTS pg_stat_statements SCHEMA pg_stat_statements_schema;'"`);
 
-			// Create stanza (must be done before first backup)
+				// Create stanza (must be done before first backup)
 				const stanzaResult = await this.exec(`pgbackrest --stanza=podgres stanza-create`);
 				if (stanzaResult.exitCode !== 0) {
 					console.error(`[PodgresSandbox] stanza-create failed: ${stanzaResult.stderr || stanzaResult.stdout}`);
@@ -494,8 +494,8 @@ exec /usr/local/bin/wal-g "$@"
 			// Take pgBackRest backup for future restores
 			console.log(`[PodgresSandbox] Taking pgBackRest backup for future restores`);
 			await this.setupPgBackRestConfig(clientId);
-			await this.exec(`pgbackrest --stanza=podgres stanza-create`).catch(() => {});
-			await this.exec(`pgbackrest --stanza=podgres --type=full backup`).catch(() => {});
+			await this.exec(`pgbackrest --stanza=podgres stanza-create`).catch(() => { });
+			await this.exec(`pgbackrest --stanza=podgres --type=full backup`).catch(() => { });
 
 			return;
 		}
