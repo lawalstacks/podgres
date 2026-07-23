@@ -1,0 +1,22 @@
+{
+  "name": "podgres",
+  "version": "0.1.0",
+  "description": "Podgres CLI — migrate, push, and manage your Podgres databases",
+  "type": "module",
+  "bin": {
+    "podgres": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx src/index.ts"
+  },
+  "dependencies": {
+    "@podgres/pg": "^0.3.1",
+    "dotenv": "^16.6.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.1",
+    "tsx": "^4.23.1",
+    "typescript": "^5.9.3"
+  }
+}
