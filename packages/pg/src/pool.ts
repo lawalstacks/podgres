@@ -13,6 +13,7 @@ export class Pool extends PgPool {
 			Client,
 		});
 	}
+
 }
 
 export type PoolClient = Client;

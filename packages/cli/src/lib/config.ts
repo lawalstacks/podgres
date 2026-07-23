@@ -1,5 +1,5 @@
-import { readFileSync, existsSync, readdirSync } from 'fs';
-import { join, dirname } from 'path';
+import { existsSync } from 'fs';
+import { join } from 'path';
 import { config } from 'dotenv';
 
 export interface PodgresConfig {
@@ -9,25 +9,22 @@ export interface PodgresConfig {
 }
 
 export function loadConfig(cwd: string, cliUrl?: string, cliDir?: string): PodgresConfig {
-  // 1. CLI flag --url
   if (cliUrl) {
     return { url: cliUrl, migrationsDir: resolveMigrationsDir(cwd, cliDir, 'raw'), orm: 'raw' };
   }
 
-  // 2. podgres.config.js
   const podgresConfigPath = join(cwd, 'podgres.config.js');
   if (existsSync(podgresConfigPath)) {
     const cfg = require(podgresConfigPath);
-    return { url: cfg.url || cfg.database, migrationsDir: resolveMigrationsDir(cwd, cliDir, detectOrm(cwd)), orm: detectOrm(cwd) };
+    const orm = detectOrm(cwd);
+    return { url: cfg.url || cfg.database, migrationsDir: resolveMigrationsDir(cwd, cliDir, orm), orm };
   }
 
-  // 3. Load .env
   const envPath = join(cwd, '.env');
   if (existsSync(envPath)) {
     config({ path: envPath });
   }
 
-  // Also check prisma/.env
   const prismaEnvPath = join(cwd, 'prisma', '.env');
   if (existsSync(prismaEnvPath)) {
     config({ path: prismaEnvPath });
@@ -48,7 +45,7 @@ export function loadConfig(cwd: string, cliUrl?: string, cliDir?: string): Podgr
   return { url, migrationsDir, orm };
 }
 
-function detectOrm(cwd: string): 'prisma' | 'drizzle' | 'raw' {
+export function detectOrm(cwd: string): 'prisma' | 'drizzle' | 'raw' {
   if (existsSync(join(cwd, 'prisma', 'schema.prisma'))) return 'prisma';
   if (existsSync(join(cwd, 'drizzle.config.ts')) || existsSync(join(cwd, 'drizzle.config.js'))) return 'drizzle';
   return 'raw';

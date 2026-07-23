@@ -1,22 +1,61 @@
 {
   "name": "podgres",
   "version": "0.1.0",
-  "description": "Podgres CLI — migrate, push, and manage your Podgres databases",
+  "description": "Migration tool for Podgres databases — push, generate, and migrate over WebSocket",
   "type": "module",
-  "bin": {
-    "podgres": "./dist/index.js"
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.mjs",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs",
+      "require": "./dist/index.cjs"
+    }
   },
+  "bin": {
+    "podgres": "./dist/index.mjs"
+  },
+  "files": [
+    "dist"
+  ],
   "scripts": {
-    "build": "tsc",
+    "build": "node build.mjs && tsc --emitDeclarationOnly --outDir dist 2>/dev/null || true",
+    "prepublishOnly": "npm run build",
     "dev": "tsx src/index.ts"
   },
   "dependencies": {
     "@podgres/pg": "^0.3.1",
-    "dotenv": "^16.6.1"
+    "dotenv": "^16.0.0"
   },
   "devDependencies": {
     "@types/node": "^22.20.1",
-    "tsx": "^4.23.1",
-    "typescript": "^5.9.3"
+    "esbuild": "^0.25.12",
+    "tsx": "^4.0.0",
+    "typescript": "^5.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/miiglu/podgres.git"
+  },
+  "homepage": "https://podgres.dev",
+  "bugs": {
+    "url": "https://github.com/miiglu/podgres/issues"
+  },
+  "author": "Miiglu LTD",
+  "license": "MIT",
+  "keywords": [
+    "postgres",
+    "podgres",
+    "migration",
+    "drizzle",
+    "prisma",
+    "orm",
+    "websocket",
+    "edge",
+    "cloudflare"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
   }
 }

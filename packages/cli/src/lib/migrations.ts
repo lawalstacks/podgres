@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync, existsSync } from 'fs';
-import { join, basename } from 'path';
+import { join } from 'path';
 import { createHash } from 'crypto';
 
 export interface Migration {
@@ -18,6 +18,8 @@ export interface AppliedMigration {
 }
 
 export function scanMigrations(dir: string): Migration[] {
+  if (!existsSync(dir)) return [];
+
   const entries = readdirSync(dir, { withFileTypes: true });
 
   // Prisma format: migrations/20260722_init/migration.sql
@@ -56,7 +58,6 @@ export function scanMigrations(dir: string): Migration[] {
 }
 
 export async function getAppliedMigrations(client: any): Promise<AppliedMigration[]> {
-  // Table might not exist yet
   try {
     const result = await client.query(
       'SELECT id, name, checksum, applied_at, execution_ms FROM _podgres_migrations ORDER BY applied_at'
