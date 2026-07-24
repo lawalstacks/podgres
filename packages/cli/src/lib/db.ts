@@ -1,11 +1,10 @@
-import { Pool } from '@podgres/pg';
-
 export interface DbClient {
   query: (sql: string, params?: any[]) => Promise<any>;
   release: () => void;
 }
 
-export async function connectDb(url: string): Promise<{ pool: Pool; client: DbClient }> {
+export async function connectDb(url: string): Promise<{ pool: any; client: DbClient }> {
+  const { Pool } = await import('@podgres/pg');
   const pool = new Pool({ connectionString: url });
   const pgPool = pool as any;
   const client = await pgPool.connect();

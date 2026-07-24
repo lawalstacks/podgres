@@ -6,6 +6,8 @@ import { generate } from './commands/generate.js';
 import { migrate } from './commands/migrate.js';
 import { status } from './commands/status.js';
 import { reset } from './commands/reset.js';
+import { dev } from './commands/dev.js';
+import { merge } from './commands/merge.js';
 
 const args = process.argv.slice(2);
 const command = args[0];
@@ -32,11 +34,30 @@ async function main() {
   const dryRun = hasFlag('dry-run');
   const force = hasFlag('force');
   const acceptDataLoss = hasFlag('accept-data-loss');
+  const branch = parseFlag('branch');
+  const mask = parseFlag('mask');
+  const list = hasFlag('list');
+  const deleteBranch = parseFlag('delete');
+  const reuse = hasFlag('reuse');
 
-  const config = loadConfig(cwd, url, dir);
+  // Merge flags
+  const into = parseFlag('into');
+  const apply = hasFlag('apply');
+  const data = hasFlag('data');
+  const diff = hasFlag('diff');
+  const output = parseFlag('output');
+  const verify = hasFlag('verify');
+  const rollback = hasFlag('rollback');
+  const excludeTable = parseFlag('exclude-table');
+  const excludeDataTable = parseFlag('exclude-data-table');
 
-  console.log(`\x1b[36m[podgres]\x1b[0m ORM: ${config.orm}`);
-  console.log(`\x1b[36m[podgres]\x1b[0m migrations: ${config.migrationsDir}`);
+  const skipMigrations = command === 'dev' || command === 'merge';
+  const config = loadConfig(cwd, url, dir, skipMigrations);
+
+  if (!skipMigrations) {
+    console.log(`\x1b[36m[podgres]\x1b[0m ORM: ${config.orm}`);
+    console.log(`\x1b[36m[podgres]\x1b[0m migrations: ${config.migrationsDir}`);
+  }
 
   switch (command) {
     case 'push': {
@@ -84,6 +105,45 @@ async function main() {
       break;
     }
 
+    case 'dev': {
+      const result = await dev(config, { branch, mask, list, delete: deleteBranch, reuse });
+      if (result.action === 'error') {
+        console.error(`\x1b[31m[podgres]\x1b[0m ${result.message}`);
+        process.exit(1);
+      } else if (result.action === 'listed') {
+        if (result.branches && result.branches.length > 0) {
+          console.log('\nLocal branches:');
+          result.branches.forEach((b) => console.log(`  - ${b}`));
+        } else {
+          console.log('\nNo local branches');
+        }
+      } else if (result.action === 'deleted') {
+        console.log(`\x1b[32m[podgres]\x1b[0m ${result.message}`);
+      }
+      break;
+    }
+
+    case 'merge': {
+      const result = await merge(config, {
+        branch,
+        into,
+        apply,
+        force,
+        data,
+        diff,
+        output,
+        verify,
+        rollback,
+        excludeTable,
+        excludeDataTable,
+      });
+      if (result.action === 'error') {
+        console.error(`\x1b[31m[podgres]\x1b[0m ${result.message}`);
+        process.exit(1);
+      }
+      break;
+    }
+
     default:
       console.error(`\x1b[31m[podgres]\x1b[0m unknown command: ${command}`);
       printHelp();
@@ -101,13 +161,29 @@ Commands:
   migrate                     Apply pending migrations
   status                      Check migration status
   reset                       Drop all + re-apply all migrations
+  dev                         Branch-to-Browser (local PGlite sandbox)
+  merge                       Diff and merge schema changes
 
 Options:
   --url <connectionString>    Database connection string
   --dir <path>                Migration directory
   --dry-run                   Show what would be applied (migrate only)
-  --force                     Skip confirmation (reset only)
+  --force                     Skip confirmation (reset, merge)
   --accept-data-loss          Skip data loss warning (push only)
+  --branch <name>             Branch name (dev, merge)
+  --mask <table:cols>         PII masking — e.g. "users:email,phone" (dev only)
+  --list                      List local branches (dev only)
+  --delete <name>             Delete a local branch (dev only)
+  --reuse                     Reuse existing local branch (dev only)
+  --into <target>             Target branch (merge only, default: main)
+  --apply                     Apply migration (merge only, default: dry-run)
+  --data                      Include data diffing (merge only)
+  --diff                      Show detailed diff report (merge only)
+  --output <file>             Write migration SQL to file (merge only)
+  --verify                    Verify migration after apply (merge only)
+  --rollback                  Generate rollback SQL (merge only)
+  --exclude-table <tables>    Skip tables in diff (merge only)
+  --exclude-data-table <tables>  Skip data diff for tables (merge only)
   --help                      Show this help
 
 Workflow:
@@ -117,6 +193,18 @@ Workflow:
   podgres status              # check what's applied
   podgres reset               # nuke and re-apply
 
+Branch-to-Browser:
+  podgres dev --branch feat   # stream snapshot → local PGlite
+  podgres dev --list          # list local branches
+  podgres dev --delete feat   # remove local branch
+  podgres dev --branch feat --reuse   # reuse existing local copy
+
+Merge:
+  podgres merge --branch feat          # preview migration to main
+  podgres merge --branch feat --into staging  # preview migration to staging
+  podgres merge --branch feat --apply  # apply migration to main
+  podgres merge --branch feat --apply --force  # include destructive changes
+
 Examples:
   podgres push
   podgres generate
@@ -124,6 +212,10 @@ Examples:
   podgres migrate --dry-run
   podgres status
   podgres reset --force
+  podgres dev --branch feature-alpha
+  podgres dev --branch feature-alpha --mask "users:email,phone"
+  podgres merge --branch feature-alpha
+  podgres merge --branch feature-alpha --apply
   podgres push --url "postgres://podgres:pod_v1_...@podgres.example.workers.dev/db"
 
 Environment:

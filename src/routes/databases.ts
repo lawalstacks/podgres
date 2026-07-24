@@ -185,6 +185,70 @@ app.post('/databases/:clientId/query', async (c) => {
 	}
 });
 
+app.post('/databases/:clientId/branches', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const { name, mask } = await c.req.json();
+		if (!name) return c.json({ error: 'name is required' }, 400);
+
+		const db = createDb(c.env.DB);
+		const row = await db.select().from(databases).where(eq(databases.clientId, clientId)).limit(1);
+		if (row.length === 0) return c.json({ error: 'Not found' }, 404);
+		if (row[0].status !== 'active') return c.json({ error: `Database is ${row[0].status}` }, 400);
+
+		const { stub } = await getSandboxStub(c.env, clientId);
+		const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+		const auth = c.req.header('Authorization');
+		if (auth) headers['Authorization'] = auth;
+		const response = await stub.fetch('http://do/branch', {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ name, mask }),
+		});
+		return response as any;
+	} catch (err: any) {
+		return c.json({ error: err.message }, 404);
+	}
+});
+
+app.get('/databases/:clientId/branches/:name/download', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const name = c.req.param('name');
+
+		const db = createDb(c.env.DB);
+		const row = await db.select().from(databases).where(eq(databases.clientId, clientId)).limit(1);
+		if (row.length === 0) return c.json({ error: 'Not found' }, 404);
+		if (row[0].status !== 'active') return c.json({ error: `Database is ${row[0].status}` }, 400);
+
+		// Validate auth via DO (lightweight, no data transfer)
+		const { stub } = await getSandboxStub(c.env, clientId);
+		const auth = c.req.header('Authorization');
+		const authResp = await stub.fetch('http://do/auth', {
+			method: 'GET',
+			headers: auth ? { Authorization: auth } : {},
+		});
+		if (!authResp.ok) {
+			const err = await authResp.json<any>();
+			return c.json(err, authResp.status as any);
+		}
+
+		// Read directly from R2 — no DO data transfer
+		const r2Key = `${clientId}/${name}.tar`;
+		const obj = await c.env.BRANCHES.get(r2Key);
+		if (!obj) return c.json({ error: 'Branch not found' }, 404);
+
+		return new Response(obj.body as any, {
+			headers: {
+				'Content-Type': 'text/plain',
+				'Content-Length': String(obj.size),
+			},
+		});
+	} catch (err: any) {
+		return c.json({ error: err.message }, 404);
+	}
+});
+
 app.post('/databases/:clientId/api-keys', async (c) => {
 	try {
 		const clientId = c.req.param('clientId');

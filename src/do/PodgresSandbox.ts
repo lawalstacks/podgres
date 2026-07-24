@@ -218,12 +218,24 @@ export class PodgresSandboxBase extends Sandbox {
 				return await this.handlePrepareWS(request);
 			}
 
-			if (url.pathname === '/health') {
-				const info = await this.doState.storage.get<any>('provision_result');
-				return Response.json({ status: info ? 'healthy' : 'starting' });
-			}
+		if (url.pathname === '/branch' && request.method === 'POST') {
+			const authErr = await this.validateRequestKey(request);
+			if (authErr) return authErr;
+			return await this.handleBranch(request);
+		}
 
-			return await super.fetch(request);
+		if (url.pathname === '/auth' && request.method === 'GET') {
+			const authErr = await this.validateRequestKey(request);
+			if (authErr) return authErr;
+			return Response.json({ ok: true });
+		}
+
+		if (url.pathname === '/health') {
+			const info = await this.doState.storage.get<any>('provision_result');
+			return Response.json({ status: info ? 'healthy' : 'starting' });
+		}
+
+		return await super.fetch(request);
 		} catch (err: any) {
 			return Response.json({ error: err.message }, { status: 500 });
 		}
@@ -761,6 +773,76 @@ exec /usr/local/bin/wal-g "$@"
 		const db = (this.env as Env).DB;
 		const summary = await getUsageSummary(db, result.clientId);
 		return Response.json(summary);
+	}
+
+	private async handleBranch(request: Request): Promise<Response> {
+		const result = await this.doState.storage.get<any>('provision_result');
+		if (!result) return Response.json({ error: 'Not provisioned' }, { status: 400 });
+
+		const clientId = result.clientId as string;
+		await this.ensurePostgres(clientId);
+
+		const { name, mask } = await request.json() as { name: string; mask?: { table: string; columns: string[] }[] };
+		if (!name) return Response.json({ error: 'branch name is required' }, { status: 400 });
+
+		// Apply PII masking first if requested
+		if (mask && mask.length > 0) {
+			const db = result.user || 'podgres';
+			for (const m of mask) {
+				const setClauses = m.columns.map((col) => `${col} = 'REDACTED'`).join(', ');
+				await this.exec(
+					`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U ${db} -d ${db} -c 'UPDATE ${m.table} SET ${setClauses}'"`,
+				).catch(() => { });
+			}
+		}
+
+		// pg_dump writes tar directly to file, then stream file to R2
+		const db = result.user || 'podgres';
+		const r2Key = `${clientId}/${name}.tar`;
+		const tmpPath = `/tmp/branch_${name.replace(/[^a-z0-9_-]/gi, '_')}.tar`;
+
+		const dump = await this.exec(
+			`su - postgres -c "pg_dump -h 127.0.0.1 -p ${PG_PORT} -U ${db} -d ${db} --inserts --no-owner --no-privileges -f '${tmpPath}'"`,
+		);
+		if (dump.exitCode !== 0) {
+			return Response.json({ error: `pg_dump failed: ${dump.stderr || dump.stdout}` }, { status: 500 });
+		}
+
+		const sizeResult = await this.exec(`stat -c%s '${tmpPath}'`);
+		const sizeBytes = parseInt(sizeResult.stdout.trim(), 10) || 0;
+		const sizeMB = Math.round((sizeBytes / (1024 * 1024)) * 10) / 10;
+
+		// Read file as binary stream, collect into buffer for R2
+		const fileResult = await this.readFile(tmpPath, { encoding: 'none' });
+		const reader = fileResult.content.getReader();
+		const chunks: Uint8Array[] = [];
+		let totalLen = 0;
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			chunks.push(value);
+			totalLen += value.length;
+		}
+		const buf = new Uint8Array(totalLen);
+		let offset = 0;
+		for (const chunk of chunks) {
+			buf.set(chunk, offset);
+			offset += chunk.length;
+		}
+
+		const env = this.env as Env;
+		await env.BRANCHES.put(r2Key, buf as any, {
+			httpMetadata: { contentType: 'text/plain' },
+		});
+
+		await this.exec(`rm -f '${tmpPath}'`).catch(() => {});
+
+		return Response.json({
+			name,
+			sizeMB,
+			r2Key,
+			masked: mask?.map((m) => `${m.table}(${m.columns.join(',')})`) || [],
+		});
 	}
 
 	private async handleDestroy(): Promise<Response> {

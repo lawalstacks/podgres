@@ -8,11 +8,12 @@
 
 ## Overview
 
-This spec extends `PHASE2_PRODUCTION.md` with three additions:
+This spec extends `PHASE2_PRODUCTION.md` with four additions:
 
 1. **Prisma Demo → Production Grade** — LISTEN/NOTIFY demo validating real-time features
 2. **React Demo Frontend** — Browser-based UI connecting to the demo API
-3. **podgres-extended.md Features** — Branch-to-Browser + Semantic Replication Hooks feasibility and phase assignment
+3. **podgres-extended.md Features** — Branch-to-Browser (COMPLETE) + Semantic Replication Hooks feasibility and phase assignment
+4. **Branch-to-Browser CLI** — `@podgres/cli` published, PGlite extension auto-detection, local psql/IDE access
 
 ---
 
@@ -154,21 +155,25 @@ examples/prisma-demo-react/
 
 ## 3. podgres-extended.md Features — Feasibility Analysis
 
-### 3.1 Feature 1: Branch-to-Browser
+### 3.1 Feature 1: Branch-to-Browser ✅ COMPLETE
 
-**Concept:** `podgres dev --branch feature-alpha` streams a pgBackRest PITR snapshot to local PGlite WASM, exposing `postgresql://localhost:5432`.
+**Concept:** `podgres dev --branch feature-alpha` streams a pg_dump snapshot to local PGlite WASM, exposing `postgresql://localhost:5432/<branch>`.
 
-#### Feasibility Assessment
+#### Implementation
 
-| Component | Difficulty | Status | Effort |
+| Component | Difficulty | Status | Actual |
 |-----------|-----------|--------|--------|
-| pgBackRest PITR to tar | Low | pgBackRest supports `--type=time` + `--target` | Already works |
-| Tar streaming over WebSocket | Medium | Binary frame protocol over existing WS | ~2-3 days |
-| PGlite WASM runtime | Low | npm package (`@electric-sql/pglite`) | 0 days |
-| pg-gateway (TCP→WASM bridge) | Low | npm package (`@electric-sql/pg-gateway`) | 0 days |
-| CLI command (`podgres dev`) | Low | New command in existing CLI | ~1 day |
-| PII masking (column redaction) | Medium | pgBackRest restore options or post-restore SQL | ~1-2 days |
-| **Total** | | | **~5-7 days** |
+| DO handleBranch() — pg_dump → R2 | Low | ✅ Done | `pg_dump --inserts` → temp file → readFile → R2 PUT |
+| Worker routes: POST /branches + GET /download | Low | ✅ Done | Auth via DO `/auth`, Worker reads R2 directly |
+| CLI two-step flow: create + download | Low | ✅ Done | POST create → JSON, GET download → SQL dump |
+| PGlite WASM restore | Low | ✅ Done | `db.exec(sql)` applies schema+data |
+| pg-gateway TCP server | Low | ✅ Done | localhost:5432, trust auth |
+| Extension auto-detection | Medium | ✅ Done | Parse `CREATE EXTENSION` → load WASM extensions |
+| PII masking | Medium | ✅ Done | `--mask "users:email,phone"` |
+| Branch management | Low | ✅ Done | `--list`, `--delete`, `--reuse` |
+| Branch-named connection string | Low | ✅ Done | `postgresql://postgres@localhost:5432/<branch>` |
+| Merge-back | High | 🔜 Future | Diff local vs original → generate migration SQL |
+| PITR streaming | Medium | 🔜 Future | `--pitr <timestamp>` flag |
 
 #### Architecture
 
@@ -294,19 +299,20 @@ No other Postgres provider has built-in AI processing on row changes. Developers
 | 13 | Tier types extracted to tiers.ts | ✅ Done |
 | 14 | TIER_SPEC.md published | ✅ Done |
 
-### Phase 3 — Production Grade Demo (NEXT)
+### Phase 3 — Production Grade Demo ✅ DONE
 
 | # | What | Effort | Status |
 |---|------|--------|--------|
-| 15 | Prisma demo: LISTEN/NOTIFY routes (subscribe, stream, publish) | 2 days | 🔜 Next |
-| 16 | Prisma demo: Event-driven routes (post_created, order_status, comments) | 1 day | 🔜 Next |
-| 17 | Prisma demo: Missing CRUD routes (orders, products, comments, search) | 2 days | 🔜 Next |
-| 18 | React demo: Vite + React 19 + Tailwind + React Query scaffold | 1 day | 🔜 Next |
-| 19 | React demo: Dashboard page (post list, order list, product list) | 1 day | 🔜 Next |
-| 20 | React demo: Create post form + live feed (SSE) | 1 day | 🔜 Next |
-| 21 | React demo: Order management + status transitions | 1 day | 🔜 Next |
-| 22 | React demo: Semantic search via pgvector | 1 day | 🔜 Next |
-| 23 | End-to-end testing: Create → NOTIFY → SSE → React re-render | 1 day | 🔜 Next |
+| 15 | Prisma demo: LISTEN/NOTIFY routes (subscribe, stream, publish) | 2 days | ✅ Done |
+| 16 | Prisma demo: Event-driven routes (post_created, order_status, comments) | 1 day | ✅ Done |
+| 17 | Prisma demo: Missing CRUD routes (orders, products, comments, search) | 2 days | ✅ Done |
+| 18 | Prisma demo: Modularize — services, repos, validators, routes per domain | 1 day | ✅ Done |
+| 19 | React demo: Vite + React 19 + Tailwind + React Query scaffold | 1 day | ✅ Done |
+| 20 | React demo: Dashboard page (post list, order list, product list) | 1 day | ✅ Done |
+| 21 | React demo: Create post form + live feed (SSE) | 1 day | ✅ Done |
+| 22 | React demo: Order management + status transitions | 1 day | ✅ Done |
+| 23 | React demo: Semantic search via pgvector | 1 day | ✅ Done |
+| 24 | End-to-end testing: Create → NOTIFY → SSE → React re-render | 1 day | ✅ Done |
 
 ### Phase 4 — Semantic Replication Hooks
 
@@ -318,14 +324,88 @@ No other Postgres provider has built-in AI processing on row changes. Developers
 | 27 | `podgres.yaml` config parser | 1 day | 🔜 Future |
 | 28 | pgvector UPDATE pipeline | 1 day | 🔜 Future |
 
-### Phase 5 — Branch-to-Browser
+### Phase 5 — Branch-to-Browser + Merge-back + PITR
 
 | # | What | Effort | Status |
 |---|------|--------|--------|
-| 29 | pgBackRest PITR streaming protocol | 2-3 days | 🔜 Future |
-| 30 | CLI `podgres dev --branch` command | 1 day | 🔜 Future |
-| 31 | PGlite WASM + pg-gateway integration | 1 day | 🔜 Future |
-| 32 | PII masking (column redaction) | 1-2 days | 🔜 Future |
+| 29 | Worker endpoint: pg_dump streaming → R2 upload | 1 day | ✅ Done |
+| 30 | CLI `podgres dev --branch` — download snapshot + PGlite + pg-gateway | 2 days | ✅ Done |
+| 31 | CLI `podgres merge --branch` — diff local vs original + generate migration SQL | 2-3 days | 🔜 Future |
+| 32 | PITR streaming: `--pitr <timestamp>` flag (stop PG → pgBackRest restore → pg_dump → stream) | 1-2 days | 🔜 Future |
+| 33 | PII masking: `--mask <table:col1,col2>` flag (post-restore SQL redaction) | 1-2 days | ✅ Done |
+| 34 | Local branch management: `--list`, `--delete`, `--reuse` | 1 day | ✅ Done |
+| 35 | PGlite extension auto-detection (parse CREATE EXTENSION → load WASM extensions) | 1 day | ✅ Done |
+| 36 | Extension registry: vector, postgis, pg_textsearch, pg_hashids, pg_ivm, pg_uuidv7, pgtap, age | 1 day | ✅ Done |
+| 37 | Branch-named connection string: `postgresql://postgres@localhost:5432/<branch>` | 0.5 day | ✅ Done |
+| 38 | `@podgres/cli@0.5.0` published to npm | 0.5 day | ✅ Done |
+
+#### Architecture — Full Flow
+
+```
+=== DOWNLOAD (podgres dev) ===
+
+User runs: podgres dev --branch feature-alpha
+
+CLI → Worker:
+  POST /v1/databases/:id/branches
+  { name: "feature-alpha" }
+
+Worker → DO handleBranch():
+  1. Container wakes (empty sandbox)
+  2. DO runs restoreFromBackup() — pgBackRest restores from R2 (automatic)
+  3. PG starts — data is live
+  4. pg_dump --inserts → /tmp/branch_feat.sql (read-only, zero impact on live DB)
+  5. readFile({encoding: 'none'}) → collect chunks → Uint8Array
+  6. R2 PUT: branches.put(clientId/feature-alpha.tar, buf)
+  7. Returns JSON: { name, sizeMB, r2Key }
+
+CLI → Worker:
+  GET /v1/databases/:id/branches/feature-alpha/download
+  Worker reads R2 directly (auth via DO /auth endpoint)
+  Streams SQL dump to CLI
+
+CLI:
+  8. Saves dump.sql to ~/.podgres/branches/feature-alpha/
+  9. Parses CREATE EXTENSION → loads PGlite WASM extensions (vector, postgis, etc.)
+  10. PGlite.create({ dataDir, extensions }) → db.exec(sql) applies schema + data
+  11. Close + reopen from PGDATA (persistent)
+  12. pg-gateway TCP server on localhost:5432
+  13. Returns: postgresql://localhost:5432/feature-alpha
+
+=== MERGE BACK (podgres merge) === [PLANNED]
+
+User runs: podgres merge --branch feature-alpha
+
+CLI:
+  1. pg_dump local PGlite state → current.sql
+  2. Diff original.sql vs current.sql → generates migration SQL
+  3. Applies migration to production via podgres migrate
+  4. Branch marked as merged
+
+=== PITR (podgres dev with time travel) === [PLANNED]
+
+User runs: podgres dev --branch feature-alpha --pitr "2026-07-24T10:00:00Z"
+
+Worker → DO → Container:
+  1. Container wakes
+  2. Stop PG
+  3. pgBackRest --type=time --target=<ts> restore (from R2)
+  4. Start PG
+  5. pg_dump --inserts → stream
+
+CLI:
+  6. Same as download flow (detect extensions → PGlite → pg-gateway)
+```
+
+#### Merge-back Differentiator
+
+| Provider | Local branch | Push changes back |
+|----------|-------------|-------------------|
+| Podgres | ✅ PGlite WASM via CLI | ✅ Auto-generated migration SQL (planned) |
+| Neon | ❌ Cloud-only branches | ❌ No local workflow |
+| Supabase | ❌ Cloud-only branches | ❌ No local workflow |
+| PlanetScale | ❌ MySQL only | ❌ No branching |
+| Turso | ✅ libSQL local | ⚠️ Manual diff required |
 
 ### Phase 6 — Read Replicas (per PHASE2_PRODUCTION.md)
 
@@ -351,15 +431,423 @@ No other Postgres provider has built-in AI processing on row changes. Developers
 | Differentiator | Why it matters | Competitors |
 |----------------|----------------|-------------|
 | **Branch-to-Browser** | AI agents test locally at zero cost | None — Neon/Supabase require cloud sandboxes |
+| **PGlite Extension Auto-Detection** | Extensions auto-loaded from pg_dump — no manual config | None — users must manually configure WASM extensions |
+| **Merge-back (two-way)** | Changes auto-generate migration SQL for production | Turso: manual diff; Neon/Supabase: no local workflow |
+| **PITR streaming** | Time-travel to any point-in-time, stream to local PGlite | Neon: cloud-only PITR; Supabase: no PITR |
 | **Semantic Replication Hooks** | AI processing on row changes without ETL | None — requires Kafka/Debezium manually |
 | **Scale-to-Zero with Edge Buffer** | DO stays alive, buffers queries while container sleeps | Neon/Supabase drop connections on cold start |
+| **WAL CDC (same-container)** | Real-time change capture with <50ms latency, zero network hop | Supabase: 200-400ms (separate Elixir cluster) |
 | **LISTEN/NOTIFY over WebSocket** | Real-time pub/sub works in serverless | Most serverless Postgres break this |
 | **pgBackRest delta restore** | 9.3s cold start (56% faster than WAL-G) | Neon: ~10s, Supabase: ~15-30s |
 | **One connection string for everything** | ORMs, drizzle-kit, Prisma all work via `pg` overrides | Neon has driver adapters, Supabase has direct TCP |
+| **Change Processing Pipeline** | Config-driven AI enrichment, webhooks, validation on row changes | Supabase: pass-through only (no processing) |
+| **Pipeline Dashboard** | Visual drag-and-drop builder for non-technical users | None — requires coding or external tools |
+| **Pipeline SDK** | Programmatic pipelines for complex logic | None — manual trigger/function code |
 
 ---
 
-## 6. Dual-Market Positioning
+## 6. Realtime Architecture — LISTEN/NOTIFY vs WAL CDC
+
+### 6.1 LISTEN/NOTIFY (Current Demo)
+
+LISTEN/NOTIFY is PostgreSQL's built-in pub/sub. The developer manually fires notifications via triggers:
+
+```sql
+-- Developer writes this for EVERY table they want to watch
+CREATE OR REPLACE FUNCTION notify_post_change() RETURNS trigger AS $$
+BEGIN
+  PERFORM pg_notify('post_created', json_build_object(
+    'id', NEW.id, 'title', NEW.title
+  )::text);
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER on_post_change AFTER INSERT ON posts
+  FOR EACH ROW EXECUTE FUNCTION notify_post_change();
+```
+
+#### Limitations
+
+| Limitation | Impact |
+|-----------|--------|
+| **Manual trigger per table** | Forget a table → silent gap in realtime feed |
+| **No old row data** | UPDATE/DELETE don't include previous values unless manually constructed |
+| **8KB payload limit** | Large rows get truncated |
+| **No database-level filtering** | Receive everything, filter in application code |
+| **No guaranteed delivery** | Lost if no listener at time of NOTIFY |
+| **No change history** | Can't query "what changed in the last 5 minutes" |
+
+### 6.2 WAL-Level CDC (Planned)
+
+WAL CDC reads PostgreSQL's Write-Ahead Log via logical replication slots. Every change to every table is captured automatically — no triggers needed.
+
+```sql
+-- One-time setup
+ALTER SYSTEM SET wal_level = 'logical';
+CREATE PUBLICATION podgres_realtime FOR TABLE posts, orders, comments;
+SELECT pg_create_logical_replication_slot('podgres_slot', 'pgoutput');
+
+-- Reader polls the slot — all changes captured automatically
+SELECT * FROM pg_logical_slot_peek_changes('podgres_slot', NULL, NULL,
+  'proto_version', '1',
+  'publication_names', 'podgres_realtime'
+);
+```
+
+#### How It Compares
+
+| | LISTEN/NOTIFY | WAL CDC |
+|---|--------------|---------|
+| **Who captures changes** | Developer (via triggers) | PostgreSQL (automatically) |
+| **Coverage** | Only tables with triggers | All published tables |
+| **Setup per table** | Write trigger + function | Add table to publication |
+| **Old row data** | Manual trigger construction | Automatic from WAL |
+| **Payload limit** | 8KB | None (full row) |
+| **Filtering** | Application code only | Filter at WAL reader (zero DB cost) |
+| **Delivery** | Lost if no listener | Replay from last known position |
+| **Change history** | None | WAL retained for configured period |
+
+#### Analogy
+
+LISTEN/NOTIFY = a doorbell. You install it on one door. If someone enters through a window, you don't know.
+
+WAL CDC = security cameras. Every entrance is recorded automatically. You just watch the feed.
+
+### 6.3 pgBackRest vs WAL CDC — Same WAL, Different Purpose
+
+Both read PostgreSQL's WAL, but for completely different use cases:
+
+| | pgBackRest | WAL CDC |
+|---|-----------|---------|
+| **Reads from** | Archived segments (disk/R2) | Replication slot (memory) |
+| **Purpose** | Backup, restore, cold start | Real-time change streaming |
+| **Latency** | Minutes (batch) | Milliseconds (streaming) |
+| **Retention** | Days/weeks (R2 storage) | Seconds/minutes (slot retention) |
+| **Status** | ✅ Implemented | 🔜 To be implemented |
+
+They coexist without conflict:
+
+```
+PostgreSQL
+    ├── writes WAL to disk
+    │       ↓
+    │   pgBackRest archives to R2
+    │       ↓
+    │   Backup / restore / cold start (9.3s)
+    │
+    └── replication slot (in-memory)
+            ↓
+        Go binary reads CDC
+            ↓
+        Realtime subscribers (<50ms)
+```
+
+### 6.4 Podgres Realtime Architecture
+
+```
+PostgreSQL (writes WAL automatically)
+    ↓ (same container)
+Go binary (WAL reader in Durable Object sandbox)
+    ├── Reads logical replication slot
+    ├── Decodes WAL via pgoutput
+    ├── Filters by subscriber config (table, schema, column values)
+    └── Delivers to WebSocket subscribers
+        ↓
+    @podgres/realtime SDK (client-side)
+        ├── Manages connection
+        ├── Parses change events
+        ├── Handles reconnection + replay
+        └── Exposes developer-friendly API
+```
+
+### 6.5 Comparison with Supabase Realtime
+
+| Layer | Supabase | Podgres |
+|-------|----------|---------|
+| **CDC source** | WAL logical replication (Elixir cluster) | WAL logical replication (Go binary in sandbox) |
+| **Infrastructure** | Separate Elixir cluster (network hop) | Same container as DB (zero hop) |
+| **Latency** | 200-400ms | <50ms |
+| **Filtering** | RLS per subscriber (DB cost per event) | Filter in WAL reader (zero DB cost) |
+| **Delivery** | Fire-and-forget | Queue-backed (replay on reconnect) |
+| **Change processing** | Pass-through only | Configurable pipeline (AI, webhooks, validation) |
+| **SDK** | `@supabase/supabase-js` | `@podgres/realtime` (planned) |
+| **Developer API** | `.on('postgres_changes', { ... })` | `.on('INSERT', { table: 'posts' }, ...)` (planned) |
+
+#### Supabase Weaknesses
+
+- **Single-threaded WAL processing** — ordered but latency climbs under load (200-400ms at moderate write rates, 500ms+ at high)
+- **RLS tax** — 100 subscribers × 1 INSERT = 100 authorization reads against DB per event
+- **No delivery guarantees** — fire-and-forget, missed events on reconnect require full re-fetch
+- **DELETE events can't be filtered** — need soft deletes as workaround
+- **Separate Elixir cluster** — network hop between DB and realtime engine
+
+### 6.6 Change Processing Pipeline
+
+Beyond raw CDC, Podgres can process changes before delivery:
+
+```
+Row INSERT/UPDATE/DELETE
+    ↓
+PostgreSQL WAL (automatic capture)
+    ↓
+Go binary (decode + filter)
+    ↓
+Processing pipeline (configurable per table)
+    ├── Enrich with AI (embeddings, tags, summaries)
+    ├── Validate data (reject/flag invalid entries)
+    ├── Compute derived fields (totals, aggregates)
+    ├── Sync denormalized tables
+    ├── Route notifications (different channels per change type)
+    ├── Transform data (normalize addresses, extract metadata)
+    ├── Conditional workflows (order > $1000 → approval flow)
+    ├── Webhook fan-out (send to external services)
+    └── Audit logging (full change history)
+    ↓
+Deliver to subscribers
+```
+
+#### Config Example
+
+```yaml
+features:
+  change_processing:
+    - table: "orders"
+      on: ["INSERT", "UPDATE"]
+      pipeline:
+        - action: "compute_delta"
+          source_column: "quantity"
+          target_table: "inventory"
+          target_column: "stock"
+          operation: "subtract"
+        
+        - action: "webhook"
+          url: "https://api.shipping.com/orders"
+          condition: "NEW.status = 'shipped'"
+        
+        - action: "ai_tag"
+          model: "@cf/meta/llama-3-8b-instruct"
+          source_column: "notes"
+          target_column: "tags"
+
+    - table: "posts"
+      on: ["INSERT"]
+      pipeline:
+        - action: "vectorize"
+          model: "@cf/baai/bge-large-en-v1.5"
+          source_column: "content"
+          target_column: "embedding"
+        
+        - action: "webhook"
+          url: "https://hooks.slack.com/services/..."
+          condition: "NEW.published = true"
+```
+
+### 6.7 `@podgres/realtime` SDK (Planned)
+
+Developer API matching Supabase's ergonomics:
+
+```typescript
+import { createClient } from '@podgres/realtime'
+
+const podgres = createClient({ 
+  url: 'wss://podgres.lawalqozim.workers.dev/...',
+  apiKey: 'pod_v1_...'
+})
+
+// Subscribe to all INSERTs on posts table
+podgres
+  .channel('posts')
+  .on('INSERT', { table: 'posts' }, (payload) => {
+    console.log('New post:', payload.new)
+  })
+  .subscribe()
+
+// Subscribe to status changes with filtering
+podgres
+  .channel('orders')
+  .on('UPDATE', { table: 'orders', filter: "status = 'shipped'" }, (payload) => {
+    console.log('Order shipped:', payload.new)
+  })
+  .subscribe()
+
+// Subscribe to all changes across multiple tables
+podgres
+  .channel('feed')
+  .on('*', { schema: 'public' }, (payload) => {
+    console.log('Change:', payload.op, payload.table, payload.new)
+  })
+  .subscribe()
+```
+
+### 6.8 Pipeline SDK (Planned)
+
+For complex logic beyond what `podgres.yaml` config covers, a programmatic SDK:
+
+```typescript
+import { definePipeline } from '@podgres/pipeline'
+
+export default definePipeline({
+  table: 'orders',
+  on: ['INSERT', 'UPDATE'],
+  steps: [
+    {
+      name: 'validate',
+      handler: (change) => {
+        if (change.new.total > 10000) return { reject: 'Order too large' }
+        if (!change.new.user_id) return { reject: 'Missing user_id' }
+        return { proceed: true }
+      }
+    },
+    {
+      name: 'compute_inventory_delta',
+      type: 'derived_field',
+      source: 'quantity',
+      target_table: 'inventory',
+      target_column: 'stock',
+      operation: 'subtract'
+    },
+    {
+      name: 'ai_tag',
+      type: 'ai_enrichment',
+      model: '@cf/meta/llama-3-8b-instruct',
+      source: 'notes',
+      target: 'tags',
+      prompt: 'Generate 3 comma-separated category tags for this order.'
+    },
+    {
+      name: 'vectorize',
+      type: 'ai_enrichment',
+      model: '@cf/baai/bge-large-en-v1.5',
+      source: 'description',
+      target: 'embedding'
+    },
+    {
+      name: 'notify_shipping',
+      type: 'webhook',
+      url: 'https://api.shipping.com/orders',
+      condition: (change) => change.new.status === 'shipped',
+      headers: { 'Authorization': 'Bearer ${env.SHIPPING_API_KEY}' }
+    },
+    {
+      name: 'audit_log',
+      type: 'audit',
+      table: 'audit_log',
+      capture: ['old', 'new']
+    }
+  ]
+})
+```
+
+#### Config vs SDK
+
+| | `podgres.yaml` | Pipeline SDK |
+|---|---------------|-------------|
+| **Audience** | Non-technical users, simple cases | Developers, complex logic |
+| **Setup** | Visual dashboard or YAML file | Code in your project |
+| **Custom logic** | Limited to built-in actions | Unlimited (any JS/TS code) |
+| **Version control** | YAML file in repo | Code in repo |
+| **Deploy** | Save to dashboard | `podgres pipeline deploy` |
+| **Use case** | "Tag posts with AI on insert" | "Validate, enrich, route, audit with custom conditions" |
+
+### 6.9 Pipeline Dashboard (Planned)
+
+Visual drag-and-drop builder for non-technical users:
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│  Pipeline Builder                                  [Save] [Deploy] │
+├──────────┬───────────────────────────────────────────────────┤
+│ TRIGGERS  │                                                   │
+│           │  orders                                            │
+│ □ INSERT  │  ┌────────────┐                                    │
+│ □ UPDATE  │  │ on: INSERT  │                                    │
+│ □ DELETE  │  │ table: orders│                                   │
+│           │  └──────┬─────┘                                    │
+│           │         │                                          │
+│ ACTIONS   │  ┌──────▼─────┐  ┌──────────┐  ┌──────────┐      │
+│           │  │  Validate   │→ │  AI Tag   │→ │ Webhook  │      │
+│ ○ Validate│  └────────────┘  └──────────┘  └──────────┘      │
+│ ○ AI Tag  │  source: notes  model: llama-3  url: slack        │
+│ ○ Webhook │                                                   │
+│ ○ Vectorize│  ┌──────────┐                                    │
+│ ○ Custom  │  │ Audit Log │  [Test] [View YAML]               │
+│           │  └──────────┘                                     │
+└──────────┴───────────────────────────────────────────────────┘
+```
+
+#### Dashboard Features
+
+| Feature | Description |
+|---------|-------------|
+| **Table selector** | Pick from database schema (auto-discovered) |
+| **Trigger picker** | Checkboxes for INSERT, UPDATE, DELETE |
+| **Action library** | Drag actions from sidebar (Validate, AI Tag, Webhook, Vectorize, Custom) |
+| **Visual flow** | Connect actions in sequence with visual edges |
+| **Config panel** | Click an action to configure (model, source column, target column, etc.) |
+| **Test mode** | Run with sample data before deploying |
+| **YAML export** | View/download generated `podgres.yaml` |
+| **Version history** | Roll back to previous pipeline versions |
+| **Multi-pipeline** | Multiple pipelines per table, different triggers |
+
+#### How It Works
+
+```
+User designs pipeline in dashboard
+    ↓
+Dashboard generates podgres.yaml
+    ↓
+YAML saved to user's account (D1)
+    ↓
+Go binary in sandbox reads YAML
+    ↓
+Pipeline executes on every matching change
+    ↓
+Dashboard shows live execution logs + metrics
+```
+
+### 6.10 Updated Production Phases
+
+#### Phase 8 — WAL CDC + Realtime SDK
+
+| # | What | Effort | Status |
+|---|------|--------|--------|
+| 40 | `wal_level = logical` + replication slot setup in sandbox | 2 days | 🔜 Future |
+| 41 | Go binary: WAL reader with pgoutput decoder | 3-4 days | 🔜 Future |
+| 42 | Replication slot management (create, monitor, cleanup) | 2 days | 🔜 Future |
+| 43 | Subscriber filtering (table, schema, column values) | 2 days | 🔜 Future |
+| 44 | Queue-backed delivery (replay on reconnect) | 2-3 days | 🔜 Future |
+| 45 | `@podgres/realtime` SDK (client library) | 3-4 days | 🔜 Future |
+| 46 | End-to-end testing: INSERT → WAL → SDK callback | 2 days | 🔜 Future |
+
+#### Phase 9 — Change Processing Pipeline
+
+| # | What | Effort | Status |
+|---|------|--------|--------|
+| 47 | `podgres.yaml` config parser | 1 day | 🔜 Future |
+| 48 | Processing pipeline framework (Go binary) | 3-4 days | 🔜 Future |
+| 49 | Workers AI integration (tagging + vectorize) | 2 days | 🔜 Future |
+| 50 | Webhook fan-out action | 1-2 days | 🔜 Future |
+| 51 | Conditional workflow action | 2 days | 🔜 Future |
+| 52 | Audit logging action | 1 day | 🔜 Future |
+| 53 | `@podgres/pipeline` SDK (programmatic pipelines) | 2-3 days | 🔜 Future |
+
+#### Phase 10 — Pipeline Dashboard
+
+| # | What | Effort | Status |
+|---|------|--------|--------|
+| 54 | Dashboard scaffold (React + React Flow) | 2-3 days | 🔜 Future |
+| 55 | Table schema auto-discovery | 1-2 days | 🔜 Future |
+| 56 | Action library (Validate, AI Tag, Webhook, Vectorize, Custom) | 3-4 days | 🔜 Future |
+| 57 | Visual flow editor (drag-and-drop) | 3-4 days | 🔜 Future |
+| 58 | YAML generator + validator | 1-2 days | 🔜 Future |
+| 59 | Test mode (run with sample data) | 2 days | 🔜 Future |
+| 60 | Live execution logs + metrics | 2 days | 🔜 Future |
+| 61 | Version history + rollback | 1-2 days | 🔜 Future |
+
+---
+
+## 7. Dual-Market Positioning
 
 | Target Audience | Core Value Proposition | Leveraged Tech |
 |----------------|----------------------|----------------|

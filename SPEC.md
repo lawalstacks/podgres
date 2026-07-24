@@ -77,16 +77,17 @@ The trade-off: each WS consumes one `max_connections` slot. In practice this is 
 ### Connectivity Matrix
 
 | Interface | Works now? | User setup | Use case |
-|---|---|---|---|---|---|
+|---|---|---|---|
 | HTTP Query API (`POST /query`) | ✅ Free | API Key (`Authorization: Bearer pod_v1_*`) | Apps, Workers, curl |
 | sql-bridge (Go) query engine | ✅ Free | Same | Production-grade SQL→JSON |
 | Multi-statement SQL | ✅ Free | Same | Batch DDL/DML in one request |
 | Transactions (BEGIN/COMMIT) | ✅ Free | Same | Atomic multi-statement ops |
 | API Key Management | ✅ Free | `POST /api-keys` | Create/list/delete scoped keys |
-| Outerbase Studio (web SQL) | 🔜 Future | None | Browser-based DB admin |
+| Outerbase Studio (web SQL) | ✅ Free | Connect to localhost:5432 branch | Browser-based DB admin |
 | `@podgres/pg` (WS pg protocol) | ✅ Free | `pg` overrides → connection string | ORMs, drizzle-kit, migrations |
 | Concurrent WS connections | ✅ Free | Same | Multi-client apps, connection pools |
 | LISTEN/NOTIFY (pub/sub) | ✅ Verified | WS `@podgres/pg` only | Real-time push, cache invalidation, job queues |
+| Branch-to-Browser (`podgres dev`) | ✅ Free | `npm i -g @podgres/cli` | Local psql/IDE against cloud snapshot |
 | psql via cloudflared | TBD | Install cloudflared | Power users, debugging |
 | Direct psql (no client) | ❌ Needs Spectrum ($25/mo) | None | Production launch |
 
@@ -796,8 +797,27 @@ Each client gets a dedicated Sandbox container + Postgres + PgBouncer + WAL-G. N
 | 29 | Outerbase Studio embed (web SQL editor) | 🔜 Future |
 | 30 | Prisma driver adapter (`@prisma/adapter-pg` + `@podgres/pg`) | ✅ Complete |
 | 31 | Prisma demo app (full CRUD, Pool over WebSocket) | ✅ Complete |
-| 32 | TCP-to-WebSocket bridge (Prisma CLI support) | 🔜 Next |
+| 32 | TCP-to-WebSocket bridge (Prisma CLI support) | ✅ Complete (sql-bridge in container) |
 | 33 | Spectrum for direct psql | 🔜 On launch |
+
+### Branch-to-Browser (CLI)
+
+| # | What | Status |
+|---|---|---|
+| 34 | `@podgres/cli` — npm package (`podgres dev`, `push`, `generate`, `migrate`, `status`, `reset`) | ✅ Published (v0.5.0) |
+| 35 | `podgres dev --branch <name>` — pg_dump → R2 → CLI → PGlite WASM → localhost:5432 | ✅ Working |
+| 36 | DO `handleBranch()` — pg_dump --inserts to temp file → readFile → R2 upload | ✅ Working |
+| 37 | Worker `POST /branches` (create) + `GET /branches/:name/download` (stream from R2) | ✅ Working |
+| 38 | CLI two-step flow: POST create → JSON with r2Key, GET download → SQL dump | ✅ Working |
+| 39 | PGlite WASM restore: `db.exec(sql)` applies schema+data, pg-gateway TCP on localhost | ✅ Working |
+| 40 | PGlite extension auto-detection: parse `CREATE EXTENSION` → load available WASM extensions | ✅ Working |
+| 41 | Extension registry: vector, postgis, pg_textsearch, pg_hashids, pg_ivm, pg_uuidv7, pgtap, age | ✅ Bundled |
+| 42 | `--reuse` flag: skip download, boot from local PGDATA cache | ✅ Working |
+| 43 | `--mask "users:email,phone"`: PII masking on snapshot | ✅ Working |
+| 44 | `--list` / `--delete`: manage local branches | ✅ Working |
+| 45 | Branch-named connection string: `postgresql://postgres@localhost:5432/<branch-name>` | ✅ Working |
+| 46 | pg-gateway trust auth — no password needed for local dev | ✅ Working |
+| 47 | Local psql/IDE connection to branch: `psql postgresql://postgres@localhost:5432/<name>` | ✅ Working |
 
 ---
 
@@ -825,6 +845,90 @@ Each client gets a dedicated Sandbox container + Postgres + PgBouncer + WAL-G. N
 - Pages: database list, database detail (connection info, metrics, queries), settings, billing
 - Uses `@podgres/client` for API calls from the dashboard Worker
 - React Router v7 for routing, Cloudflare Workers adapter for deployment
+
+---
+
+## Branch-to-Browser — Local Development Sandbox
+
+**Date**: 2026-07-24
+
+### What it does
+
+`podgres dev --branch <name>` creates a local Postgres sandbox from your cloud database snapshot. Query it with psql, your IDE, or any Postgres client — zero setup, zero cloud dependency after download.
+
+### Flow
+
+```
+podgres dev --branch feat
+  │
+  ├─1. POST /v1/databases/:id/branches { name }
+  │     → Worker → DO handleBranch()
+  │     → pg_dump --inserts → temp file → readFile → R2 PUT
+  │     → Returns { name, sizeMB, r2Key }
+  │
+  ├─2. GET /v1/databases/:id/branches/:name/download
+  │     → Worker reads R2 directly (auth via DO /auth)
+  │     → Streams SQL dump to CLI
+  │
+  ├─3. CLI saves dump.sql to ~/.podgres/branches/<name>/
+  │
+  ├─4. Detect extensions in SQL → load PGlite WASM extensions
+  │     → vector, postgis, pg_textsearch, etc.
+  │
+  ├─5. PGlite.create({ dataDir, extensions })
+  │     → db.exec(sql) — applies schema + data
+  │
+  ├─6. Close + reopen from PGDATA (persistent)
+  │
+  └─7. pg-gateway TCP server on localhost:5432
+        → psql/IDE/app connects via standard PG wire protocol
+```
+
+### Connection string
+
+```
+postgresql://postgres@localhost:5432/<branch-name>
+```
+
+Branch name is used as the database name — each branch gets its own isolated namespace.
+
+### PGlite Extension Support
+
+The CLI detects `CREATE EXTENSION` statements in the pg_dump output and dynamically loads matching PGlite WASM extensions:
+
+| Extension | Package | Status |
+|---|---|---|
+| vector | `@electric-sql/pglite-pgvector` | ✅ Auto-loaded |
+| postgis | `@electric-sql/pglite-postgis` | ✅ Auto-loaded |
+| pg_textsearch | `@electric-sql/pglite-pg_textsearch` | ✅ Auto-loaded |
+| pg_hashids | `@electric-sql/pglite-pg_hashids` | ✅ Auto-loaded |
+| pg_ivm | `@electric-sql/pglite-pg_ivm` | ✅ Auto-loaded |
+| pg_uuidv7 | `@electric-sql/pglite-pg_uuidv7` | ✅ Auto-loaded |
+| pgtap | `@electric-sql/pglite-pgtap` | ✅ Auto-loaded |
+| age | `@electric-sql/pglite-age` | ✅ Auto-loaded |
+
+Built-in extensions (plpgsql, pg_trgm, btree_gist, hstore, uuid-ossp, pgcrypto, etc.) are always available in PGlite.
+
+### Outerbase Studio
+
+Outerbase can connect to the local PGlite branch via the standard Postgres connection string:
+```
+postgresql://postgres@localhost:5432/<branch-name>
+```
+This gives you a visual database editor with table browser, data grid, and SQL editor — all running against your local PGlite snapshot.
+
+### What becomes possible
+
+| Feature | Without Branch-to-Browser | With Branch-to-Browser |
+|---|---|---|
+| Query local snapshot | ❌ Must query cloud DB | ✅ `psql postgresql://postgres@localhost:5432/feat` |
+| IDE integration | ❌ No local Postgres | ✅ DBeaver, DataGrip, pgAdmin connect directly |
+| Offline development | ❌ Requires internet | ✅ Fully local after initial download |
+| Test against prod data | ❌ Risky queries on cloud | ✅ Safe — local copy, can't break anything |
+| Schema exploration | ❌ Must query cloud | ✅ `pg_dump` + local PGlite, browse tables |
+| Extension support | ❌ Limited | ✅ vector, postgis, etc. auto-detected |
+| Branch isolation | ❌ Single cloud DB | ✅ Multiple local branches, each isolated |
+| PII masking | ❌ See real data | ✅ `--mask "users:email,phone"` anonymizes |
 
 ---
 

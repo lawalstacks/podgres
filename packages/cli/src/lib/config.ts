@@ -6,18 +6,23 @@ export interface PodgresConfig {
   url: string;
   migrationsDir: string;
   orm: 'prisma' | 'drizzle' | 'raw';
+  databaseId?: string;
+  apiKey?: string;
 }
 
-export function loadConfig(cwd: string, cliUrl?: string, cliDir?: string): PodgresConfig {
+export function loadConfig(cwd: string, cliUrl?: string, cliDir?: string, skipMigrations?: boolean): PodgresConfig {
   if (cliUrl) {
-    return { url: cliUrl, migrationsDir: resolveMigrationsDir(cwd, cliDir, 'raw'), orm: 'raw' };
+    const parsed = parseConnectionString(cliUrl);
+    return { url: cliUrl, migrationsDir: skipMigrations ? 'migrations' : resolveMigrationsDir(cwd, cliDir, 'raw'), orm: 'raw', ...parsed };
   }
 
   const podgresConfigPath = join(cwd, 'podgres.config.js');
   if (existsSync(podgresConfigPath)) {
     const cfg = require(podgresConfigPath);
     const orm = detectOrm(cwd);
-    return { url: cfg.url || cfg.database, migrationsDir: resolveMigrationsDir(cwd, cliDir, orm), orm };
+    const url = cfg.url || cfg.database;
+    const parsed = parseConnectionString(url);
+    return { url, migrationsDir: skipMigrations ? 'migrations' : resolveMigrationsDir(cwd, cliDir, orm), orm, ...parsed };
   }
 
   const envPath = join(cwd, '.env');
@@ -40,9 +45,21 @@ export function loadConfig(cwd: string, cliUrl?: string, cliDir?: string): Podgr
   }
 
   const orm = detectOrm(cwd);
-  const migrationsDir = resolveMigrationsDir(cwd, cliDir, orm);
+  const migrationsDir = skipMigrations ? 'migrations' : resolveMigrationsDir(cwd, cliDir, orm);
+  const parsed = parseConnectionString(url);
 
-  return { url, migrationsDir, orm };
+  return { url, migrationsDir, orm, ...parsed };
+}
+
+function parseConnectionString(url: string): { databaseId?: string; apiKey?: string } {
+  try {
+    const u = new URL(url);
+    const databaseId = u.pathname.replace(/^\//, '') || undefined;
+    const apiKey = u.password || undefined;
+    return { databaseId, apiKey };
+  } catch {
+    return {};
+  }
 }
 
 export function detectOrm(cwd: string): 'prisma' | 'drizzle' | 'raw' {

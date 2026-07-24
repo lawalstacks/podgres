@@ -5,6 +5,7 @@ export { TIERS, getTier, isTier, TIER_LIST, TIER_FEATURES, TIER_META, type TierF
 export interface Env {
 	DB: D1Database;
 	ARCHIVE: R2Bucket;
+	BRANCHES: R2Bucket;
 	METRICS: AnalyticsEngineDataset;
 	PODGRES_DO: DurableObjectNamespace;
 	PODGRES_SANDBOX: DurableObjectNamespace;
