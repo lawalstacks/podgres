@@ -1,10 +1,12 @@
 import { Pool as LocalPool } from 'pg';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
+import { readFile } from 'node:fs/promises';
 import type { PodgresConfig } from '../lib/config.js';
 import { introspectSchema } from '../lib/introspect.js';
 import { diffSchema, hasDestructiveChanges } from '../lib/diff.js';
-import { generateMigration, wrapInTransaction } from '../lib/sql-gen.js';
+import { generateMigration } from '../lib/sql-gen.js';
+import { detectExtensions } from '../lib/extensions.js';
 
 const BRANCHES_DIR = join(homedir(), '.podgres', 'branches');
 
@@ -20,6 +22,7 @@ export interface MergeOpts {
   rollback?: boolean;
   excludeTable?: string;
   excludeDataTable?: string;
+  stopOnError?: boolean;
 }
 
 export interface MergeResult {
@@ -71,10 +74,54 @@ export async function merge(config: PodgresConfig, opts: MergeOpts): Promise<Mer
       return { action: 'preview', source, target, statements: statements.length };
     }
 
-    const sql = wrapInTransaction(statements);
+    // Provision missing extensions before applying statements
+    const neededExtensions = await detectNeededExtensions(source);
+    if (neededExtensions.length > 0) {
+      const installedExtensions = await getCloudExtensions(targetUrl);
+      const createdExtensions = await provisionExtensions(targetUrl, neededExtensions, installedExtensions);
+      if (createdExtensions.length > 0) {
+        console.log(`\x1b[32m[podgres]\x1b[0m Installed extensions: ${createdExtensions.join(', ')}`);
+      }
+    }
+
     console.log(`\x1b[36m[podgres]\x1b[0m Applying ${statements.length} statement(s) to "${target}"...`);
-    await httpQuery(targetUrl, sql);
-    console.log(`\x1b[32m[podgres]\x1b[0m Migration applied successfully.`);
+    const errors: Array<{ index: number; description: string; error: string }> = [];
+
+    for (let i = 0; i < statements.length; i++) {
+      const stmt = statements[i];
+      const pct = Math.round(((i + 1) / statements.length) * 100);
+      process.stdout.write(`\r\x1b[36m[podgres]\x1b[0m [${pct}%] ${i + 1}/${statements.length} ${stmt.description}...`);
+
+      try {
+        await httpQuery(targetUrl, `BEGIN;\n${stmt.sql}\nCOMMIT;`);
+      } catch (err: any) {
+        // Rollback failed transaction before continuing
+        await httpQuery(targetUrl, 'ROLLBACK;').catch(() => {});
+        const msg = err.message?.replace(/^HTTP.*?failed:\s*/, '') || String(err);
+        errors.push({ index: i, description: stmt.description, error: msg });
+        if (opts.stopOnError) {
+          console.log(`\n\x1b[31m[podgres]\x1b[0m Stopping on error at statement ${i + 1}/${statements.length}.`);
+          break;
+        }
+      }
+    }
+
+    process.stdout.write('\r' + ' '.repeat(100) + '\r');
+
+    if (errors.length > 0) {
+      console.log(`\x1b[33m[podgres]\x1b[0m ${errors.length}/${statements.length} statement(s) failed:\n`);
+      for (const e of errors) {
+        console.log(`  \x1b[31m✗\x1b[0m [${e.index + 1}] ${e.description}`);
+        console.log(`    ${e.error}\n`);
+      }
+    }
+
+    const applied = statements.length - errors.length;
+    if (applied === 0) {
+      console.log(`\x1b[31m[podgres]\x1b[0m All statements failed.`);
+      return { action: 'error', source, target, message: `All ${statements.length} statements failed` };
+    }
+    console.log(`\x1b[32m[podgres]\x1b[0m ${applied}/${statements.length} statement(s) applied.`);
 
     if (opts.verify) {
       console.log(`\x1b[36m[podgres]\x1b[0m Verifying migration...`);
@@ -92,11 +139,11 @@ export async function merge(config: PodgresConfig, opts: MergeOpts): Promise<Mer
 
     if (opts.output) {
       const { writeFile } = await import('node:fs/promises');
-      await writeFile(opts.output, sql);
+      await writeFile(opts.output, statements.map((s) => s.sql).join('\n'));
       console.log(`\x1b[36m[podgres]\x1b[0m Migration SQL written to ${opts.output}`);
     }
 
-    return { action: 'applied', source, target, statements: statements.length, sql };
+    return { action: errors.length === 0 ? 'applied' : 'error', source, target, statements: applied, message: errors.length > 0 ? `${errors.length} statements failed` : undefined };
   } finally {
     await sourcePool.end();
   }
@@ -262,6 +309,85 @@ function parsePgArray(val: any): string[] {
     return inner.split(',').map((v) => v.trim().replace(/^"(.*)"$/, '$1'));
   }
   return [];
+}
+
+// --- Extension provisioning ---
+
+/**
+ * Detect extensions needed by the local branch by reading its SQL dump.
+ */
+async function detectNeededExtensions(branch: string): Promise<string[]> {
+  const dumpPath = join(BRANCHES_DIR, branch, 'dump.sql');
+  try {
+    const sql = await readFile(dumpPath, 'utf-8');
+    return detectExtensions(sql);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Query cloud database for installed extensions.
+ */
+async function getCloudExtensions(u: CloudUrl): Promise<Set<string>> {
+  const endpoint = `${u.workerUrl}/v1/databases/${u.databaseId}/query`;
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${u.apiKey}` },
+      body: JSON.stringify({ sql: `SELECT extname FROM pg_extension` }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) return new Set();
+    const data = await res.json();
+    const rows = (data as any)?.rows || [];
+    return new Set(rows.map((r: any) => r.extname));
+  } catch {
+    return new Set();
+  }
+}
+
+/**
+ * Create missing extensions on cloud. Handles partial installs where
+ * functions/types exist but extension doesn't. Returns list of created extensions.
+ */
+async function provisionExtensions(u: CloudUrl, needed: string[], installed: Set<string>): Promise<string[]> {
+  const created: string[] = [];
+  for (const ext of needed) {
+    if (installed.has(ext)) continue;
+
+    // Try simple create first
+    try {
+      await httpQuery(u, `CREATE EXTENSION IF NOT EXISTS "${ext}";`);
+      created.push(ext);
+      continue;
+    } catch {
+      // Extension may have orphan functions from partial install — clean up and retry
+    }
+
+    // Clean up orphan functions/types that conflict with extension
+    try {
+      await httpQuery(u, `
+        DO $$ DECLARE r RECORD; BEGIN
+          FOR r IN SELECT p.proname, pg_get_function_identity_arguments(p.oid) as args
+            FROM pg_proc p JOIN pg_namespace n ON p.pronamespace = n.oid
+            WHERE n.nspname = 'public' AND p.proname LIKE '%${ext}%'
+          LOOP
+            EXECUTE 'DROP FUNCTION IF EXISTS public.' || quote_ident(r.proname) || '(' || r.args || ') CASCADE';
+          END LOOP;
+        END $$;`);
+      // Also drop shell types
+      for (const t of [ext, 'halfvec', 'sparsevec']) {
+        await httpQuery(u, `DROP TYPE IF EXISTS public."${t}" CASCADE;`).catch(() => {});
+      }
+      // Retry extension create
+      await httpQuery(u, `CREATE EXTENSION IF NOT EXISTS "${ext}";`);
+      created.push(ext);
+    } catch {
+      // Extension truly unavailable on cloud PG — skip
+    }
+  }
+  return created;
 }
 
 // --- Local TCP (pg) ---

@@ -147,12 +147,35 @@ async function startBranch(
 	}
 
 	// Boot PGlite with empty data dir, then apply SQL
-	const db = await PGlite.create({ dataDir: pgDataDir, extensions });
+	const db = await PGlite.create({ dataDir: pgDataDir, extensions, initialMemory: 256 * 1024 * 1024 });
 	await db.waitReady;
 
 	console.log(`\x1b[36m[podgres]\x1b[0m Applying schema and data...`);
 
-	await db.exec(sql);
+	// Chunk large SQL to avoid WASM memory overflow
+	const CHUNK_SIZE = 5 * 1024 * 1024; // 5MB
+	if (sql.length > CHUNK_SIZE) {
+		const lines = sql.split('\n');
+		let chunk = '';
+		let chunkNum = 0;
+		const totalChunks = Math.ceil(sql.length / CHUNK_SIZE);
+		for (const line of lines) {
+			if (chunk.length + line.length > CHUNK_SIZE && chunk.length > 0) {
+				chunkNum++;
+				process.stdout.write(`\r\x1b[36m[podgres]\x1b[0m Applying chunk ${chunkNum}/${totalChunks}...`);
+				await db.exec(chunk);
+				chunk = '';
+			}
+			chunk += line + '\n';
+		}
+		if (chunk.trim()) {
+			chunkNum++;
+			await db.exec(chunk);
+			process.stdout.write(`\r\x1b[36m[podgres]\x1b[0m Applied ${chunkNum} chunks          \n`);
+		}
+	} else {
+		await db.exec(sql);
+	}
 
 	console.log(`\x1b[36m[podgres]\x1b[0m Schema applied. Starting pg-gateway...`);
 
@@ -221,7 +244,11 @@ async function bootLocal(branchDir: string, name: string): Promise<DevResult> {
 	const cleanup = async () => {
 		console.log(`\n\x1b[36m[podgres]\x1b[0m Stopping...`);
 		server.close();
+		try {
+			await db.exec('CHECKPOINT;');
+		} catch {}
 		await db.close();
+		await new Promise((r) => setTimeout(r, 200));
 		process.exit(0);
 	};
 	process.on('SIGINT', cleanup);

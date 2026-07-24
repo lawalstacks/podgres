@@ -11,6 +11,7 @@ export interface MergeOpts {
     rollback?: boolean;
     excludeTable?: string;
     excludeDataTable?: string;
+    stopOnError?: boolean;
 }
 export interface MergeResult {
     action: 'preview' | 'applied' | 'verified' | 'error';

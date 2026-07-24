@@ -51,8 +51,9 @@ async function main() {
   const rollback = hasFlag('rollback');
   const excludeTable = parseFlag('exclude-table');
   const excludeDataTable = parseFlag('exclude-data-table');
+  const stopOnError = hasFlag('stop-on-error');
 
-  const skipMigrations = command === 'dev' || command === 'merge';
+  const skipMigrations = command === 'dev' || command === 'merge' || command === 'seed';
   const config = loadConfig(cwd, url, dir, skipMigrations);
 
   if (!skipMigrations) {
@@ -137,6 +138,7 @@ async function main() {
         rollback,
         excludeTable,
         excludeDataTable,
+        stopOnError,
       });
       if (result.action === 'error') {
         console.error(`\x1b[31m[podgres]\x1b[0m ${result.message}`);
@@ -148,13 +150,20 @@ async function main() {
     case 'seed': {
       const truncate = hasFlag('truncate');
       const verifySeed = hasFlag('verify');
+      const deepVerify = hasFlag('deep-verify');
+      const verifyOnly = hasFlag('verify-only');
       const result = await seed(config, {
         branch,
         into,
         truncate,
-        verify: verifySeed,
+        verify: verifySeed || deepVerify,
+        deepVerify,
+        verifyOnly,
       });
       if (result.mismatches && result.mismatches.length > 0) {
+        process.exit(1);
+      }
+      if (result.deepMismatches && result.deepMismatches.length > 0) {
         process.exit(1);
       }
       break;
@@ -201,8 +210,10 @@ Options:
   --rollback                  Generate rollback SQL (merge only)
   --exclude-table <tables>    Skip tables in diff (merge only)
   --exclude-data-table <tables>  Skip data diff for tables (merge only)
+  --stop-on-error             Halt on first failed statement (merge only)
   --truncate                 Truncate target tables before seeding (seed only)
-  --batch <size>             Rows per INSERT batch (seed only, default: 1000)
+  --verify                    Verify row counts after seeding (seed only)
+  --deep-verify               Verify data checksums after seeding (seed only)
   --help                      Show this help
 
 Workflow:

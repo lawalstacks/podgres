@@ -18,7 +18,7 @@ export interface SqlStatement {
 export function generateMigration(diff: SchemaDiff): SqlStatement[] {
   const statements: SqlStatement[] = [];
 
-  // Order: enums, tables (CREATE), columns (ADD), indexes, foreign keys, views, functions
+  // Order: enums, tables (CREATE), FKs (all at once after tables), columns, indexes, views, functions
   // Then: alters
   // Finally: drops (reverse order)
 
@@ -32,78 +32,85 @@ export function generateMigration(diff: SchemaDiff): SqlStatement[] {
     statements.push(...createTable(table));
   }
 
-  // 3. ADD columns
+  // 3. ADD foreign keys (after ALL tables exist)
+  for (const table of diff.tables.filter((t) => t.type === 'add')) {
+    for (const fk of table.foreignKeys) {
+      statements.push(addForeignKey(table.name, fk));
+    }
+  }
+
+  // 4. ADD columns
   for (const table of diff.tables.filter((t) => t.type === 'alter')) {
     for (const col of table.columns.filter((c) => c.type === 'add')) {
       statements.push(addColumn(table.name, col));
     }
   }
 
-  // 4. ADD indexes
+  // 5. ADD indexes
   for (const table of diff.tables.filter((t) => t.type === 'alter')) {
     for (const idx of table.indexes.filter((i) => i.type === 'add')) {
       statements.push(addIndex(table.name, idx));
     }
   }
 
-  // 5. ADD foreign keys
+  // 6. ADD foreign keys (alter tables)
   for (const table of diff.tables.filter((t) => t.type === 'alter')) {
     for (const fk of table.foreignKeys.filter((f) => f.type === 'add')) {
       statements.push(addForeignKey(table.name, fk));
     }
   }
 
-  // 6. ALTER columns
+  // 7. ALTER columns
   for (const table of diff.tables.filter((t) => t.type === 'alter')) {
     for (const col of table.columns.filter((c) => c.type === 'alter')) {
       statements.push(alterColumn(table.name, col));
     }
   }
 
-  // 7. ALTER primary keys
+  // 8. ALTER primary keys
   for (const table of diff.tables.filter((t) => t.type === 'alter')) {
     if (table.primaryKey) {
       statements.push(alterPrimaryKey(table.name, table.primaryKey));
     }
   }
 
-  // 8. DROP foreign keys
+  // 9. DROP foreign keys
   for (const table of diff.tables.filter((t) => t.type === 'alter')) {
     for (const fk of table.foreignKeys.filter((f) => f.type === 'drop')) {
       statements.push(dropForeignKey(table.name, fk));
     }
   }
 
-  // 9. DROP indexes
+  // 10. DROP indexes
   for (const table of diff.tables.filter((t) => t.type === 'alter')) {
     for (const idx of table.indexes.filter((i) => i.type === 'drop')) {
       statements.push(dropIndex(idx));
     }
   }
 
-  // 10. DROP columns
+  // 11. DROP columns
   for (const table of diff.tables.filter((t) => t.type === 'alter')) {
     for (const col of table.columns.filter((c) => c.type === 'drop')) {
       statements.push(dropColumn(table.name, col));
     }
   }
 
-  // 11. CREATE/ALTER views
+  // 12. CREATE/ALTER views
   for (const view of diff.views.filter((v) => v.type === 'add' || v.type === 'alter')) {
     statements.push(createOrAlterView(view));
   }
 
-  // 12. CREATE/ALTER functions
+  // 13. CREATE/ALTER functions
   for (const fn of diff.functions.filter((f) => f.type === 'add' || f.type === 'alter')) {
     statements.push(createOrAlterFunction(fn));
   }
 
-  // 13. ALTER enums (add values)
+  // 14. ALTER enums (add values)
   for (const enumDiff of diff.enums.filter((e) => e.type === 'alter')) {
     statements.push(...alterEnum(enumDiff));
   }
 
-  // 14. DROP views
+  // 15. DROP views
   for (const view of diff.views.filter((v) => v.type === 'drop')) {
     statements.push(dropView(view));
   }
@@ -165,9 +172,7 @@ function createTable(table: TableDiff): SqlStatement[] {
     stmts.push(addIndex(table.name, idx));
   }
 
-  for (const fk of table.foreignKeys) {
-    stmts.push(addForeignKey(table.name, fk));
-  }
+  // FKs emitted separately after all tables are created
 
   return stmts;
 }
@@ -202,7 +207,7 @@ function addForeignKey(tableName: string, fk: ForeignKeyDiff): SqlStatement {
 
 function alterColumn(tableName: string, col: ColumnDiff): SqlStatement {
   return {
-    sql: `ALTER TABLE "public"."${tableName}" ALTER COLUMN "${col.name}" TYPE ${col.newType!};`,
+    sql: `ALTER TABLE "public"."${tableName}" ALTER COLUMN "${col.name}" TYPE ${col.newType!} USING "${col.name}"::${col.newType!};`,
     risk: 'WARNING',
     description: `Alter column "${col.name}" type on "${tableName}"`,
   };

@@ -17,17 +17,21 @@ export function writeQueryMetric(
 	queryType: QueryType,
 	durationMs: number,
 	rowCount: number,
+	querySql?: string,
 ): void {
 	try {
 		if (!env.METRICS) {
 			console.error(`[metrics] METRICS binding not available for ${clientId}`);
 			return;
 		}
+		const fingerprint = querySql
+			? querySql.replace(/\s+/g, ' ').trim().slice(0, 200)
+			: '';
 		env.METRICS.writeDataPoint({
-			blobs: [clientId, tier, queryType],
+			blobs: [clientId, tier, queryType, fingerprint],
 			doubles: [durationMs, rowCount],
 		});
 	} catch (err: any) {
-		console.error(`[metrics] writeDataPoint failed: ${err.message}`);
+		console.error(`[metrics] writeQueryMetric failed: ${err.message}`);
 	}
 }

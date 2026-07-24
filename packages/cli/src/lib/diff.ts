@@ -181,7 +181,7 @@ function diffColumns(source: TableInfo, target: TableInfo): ColumnDiff[] {
         type: 'alter',
         name,
         oldType: sourceCol.type,
-        newType: sourceCol.type,
+        newType: targetCol.type,
       });
     } else if (sourceCol.nullable !== targetCol.nullable || sourceCol.default !== targetCol.default) {
       // Skip default/nullable-only diffs — not safe to ALTER in a generic migration

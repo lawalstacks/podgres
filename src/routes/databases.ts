@@ -88,7 +88,7 @@ app.get('/databases/:clientId/metrics', async (c) => {
 		const clientId = c.req.param('clientId');
 		const period = c.req.query('period') || '1';
 
-		const [aeResp, r2Obj] = await Promise.all([
+		const [aeResp, slowestResp, r2Obj] = await Promise.all([
 			fetch(
 				`https://api.cloudflare.com/client/v4/accounts/${c.env.CF_ACCOUNT_ID}/analytics_engine/sql`,
 				{
@@ -100,16 +100,36 @@ app.get('/databases/:clientId/metrics', async (c) => {
 					body: `SELECT count() AS queries, avg(double1) AS avg_latency_ms, max(double1) AS max_latency_ms, min(double1) AS min_latency_ms, countIf(blob3 = 'error') AS errors, countIf(blob3 = 'read') AS reads, countIf(blob3 = 'write') AS writes, countIf(blob3 = 'multi') AS multi FROM podgres_metrics WHERE blob1 = '${clientId}' AND timestamp > now() - INTERVAL '${period}' HOUR`,
 				},
 			),
+			fetch(
+				`https://api.cloudflare.com/client/v4/accounts/${c.env.CF_ACCOUNT_ID}/analytics_engine/sql`,
+				{
+					method: 'POST',
+					headers: {
+						Authorization: `Bearer ${c.env.CLOUDFLARE_API_TOKEN}`,
+						'Content-Type': 'application/json',
+					},
+					body: `SELECT blob3 AS query_type, blob4 AS fingerprint, double1 AS duration_ms, double2 AS row_count, timestamp FROM podgres_metrics WHERE blob1 = '${clientId}' AND timestamp > now() - INTERVAL '${period}' HOUR ORDER BY double1 DESC LIMIT 25`,
+				},
+			),
 			c.env.ARCHIVE.get(`clients/${clientId}/pg_stat_cache.json`),
 		]);
 
 		const aeBody: any = aeResp.ok ? await aeResp.json() : {};
 		const row = aeBody?.data?.[0] ?? aeBody?.result?.[0] ?? {};
-		let slowestQueries: any[] = [];
+
+		const slowestBody: any = slowestResp.ok ? await slowestResp.json() : {};
+		const slowestFromAE = (slowestBody?.data ?? slowestBody?.result ?? []).map((r: any) => ({
+			query: r.fingerprint || r.query_type || '(unknown)',
+			type: r.query_type || 'unknown',
+			mean_ms: Math.round((r.duration_ms || 0) * 100) / 100,
+			rows: r.row_count || 0,
+		}));
+
+		let slowestQueries: any[] = slowestFromAE;
 		let cachedAt: number | null = null;
 		if (r2Obj) {
 			const cache: any = await r2Obj.json();
-			slowestQueries = cache.rows ?? [];
+			if (cache.rows?.length > 0) slowestQueries = cache.rows;
 			cachedAt = cache.collectedAt ?? null;
 		}
 

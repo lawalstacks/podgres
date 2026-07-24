@@ -90,6 +90,41 @@ export async function recordUsageDirect(
 	return recordUsage(db, { clientId, tier, queryType, durationMs, rowCount });
 }
 
+export async function recordStorageUsage(
+	db: D1Database,
+	clientId: string,
+	tier: string,
+	storageBytes: number,
+): Promise<void> {
+	try {
+		const hour = getHourKey();
+		const id = generateId(clientId, hour);
+		const orm = drizzle(db);
+
+		await orm.insert(usageHourly)
+			.values({
+				id,
+				clientId,
+				hour,
+				tier,
+				storageBytes,
+				cpuMs: 0,
+				queryCount: 0,
+				errorCount: 0,
+				readCount: 0,
+				writeCount: 0,
+				multiCount: 0,
+				rowCount: 0,
+			})
+			.onConflictDoUpdate({
+				target: usageHourly.id,
+				set: { storageBytes },
+			});
+	} catch (err: any) {
+		console.error(`[billing] recordStorageUsage failed for ${clientId}: ${err.message}`);
+	}
+}
+
 export interface HourlyUsage {
 	hour: string;
 	queryCount: number;

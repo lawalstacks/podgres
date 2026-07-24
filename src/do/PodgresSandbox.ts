@@ -3,7 +3,7 @@ import type { DurableObjectState } from '@cloudflare/workers-types';
 import type { Env, Region, Tier } from '../types';
 import { TIERS } from '../types';
 import { classifyQuery, writeQueryMetric } from '../metrics';
-import { recordUsageDirect, getUsageSummary, recordComputeSession, canRunQuery } from '../billing';
+import { recordUsageDirect, getUsageSummary, recordComputeSession, canRunQuery, recordStorageUsage } from '../billing';
 
 const WS_BRIDGE_PORT = 5434;
 
@@ -232,7 +232,22 @@ export class PodgresSandboxBase extends Sandbox {
 
 		if (url.pathname === '/health') {
 			const info = await this.doState.storage.get<any>('provision_result');
-			return Response.json({ status: info ? 'healthy' : 'starting' });
+			if (!info) return Response.json({ status: 'starting' });
+
+			// Verify PG is actually read-write (not stuck in recovery)
+			try {
+				const inRecovery = await this.exec(`su - postgres -c "pg_isready -h 127.0.0.1 -p ${PG_PORT} -q && echo ready || echo waiting"`);
+				if (inRecovery.stdout.trim() !== 'ready') {
+					return Response.json({ status: 'degraded', reason: 'pg_not_ready', clientId: info.clientId });
+				}
+				const rwCheck = await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -tAc 'SELECT pg_is_in_recovery()' 2>/dev/null"`);
+				if (rwCheck.stdout.trim() === 't') {
+					return Response.json({ status: 'degraded', reason: 'in_recovery', clientId: info.clientId });
+				}
+			} catch {
+				// If we can't check, return healthy based on storage
+			}
+			return Response.json({ status: 'healthy', clientId: info.clientId });
 		}
 
 		return await super.fetch(request);
@@ -544,15 +559,44 @@ exec /usr/local/bin/wal-g "$@"
 			console.log(`[PodgresSandbox] Postgres restored from backup (tier=${this.tier})`);
 		}
 
-		// Wait for PG to accept connections + recovery to complete (single fast loop)
-		for (let i = 0; i < 100; i++) {
-			const ready = await this.exec(`su - postgres -c "pg_isready -h 127.0.0.1 -p ${PG_PORT} -q && echo ready || echo waiting"`);
-			if (ready.stdout.trim() === 'ready') {
-				if (!justRestored) break;
-				const inRecovery = await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -tAc 'SELECT pg_is_in_recovery()' 2>/dev/null"`);
-				if (inRecovery.stdout.trim() === 'f') break;
+		// Wait for PG to accept connections + recovery to complete
+		// Industrial: wait up to 120s, then force promote if still stuck
+		if (justRestored) {
+			const MAX_RECOVERY_SECONDS = 120;
+			const INTERVAL_MS = 500;
+			const maxIter = Math.ceil((MAX_RECOVERY_SECONDS * 1000) / INTERVAL_MS);
+			let recovered = false;
+
+			for (let i = 0; i < maxIter; i++) {
+				const ready = await this.exec(`su - postgres -c "pg_isready -h 127.0.0.1 -p ${PG_PORT} -q && echo ready || echo waiting"`);
+				if (ready.stdout.trim() === 'ready') {
+					const inRecovery = await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -tAc 'SELECT pg_is_in_recovery()' 2>/dev/null"`);
+					if (inRecovery.stdout.trim() === 'f') {
+						recovered = true;
+						break;
+					}
+				}
+				await new Promise((r) => setTimeout(r, INTERVAL_MS));
 			}
-			await new Promise((r) => setTimeout(r, 200));
+
+			if (!recovered) {
+				console.log(`[PodgresSandbox] PG still in recovery after ${MAX_RECOVERY_SECONDS}s — forcing pg_promote()`);
+				await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -c 'SELECT pg_promote(wait := true, wait_seconds := 60);'"`);
+				// Verify promotion succeeded
+				const postPromote = await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -tAc 'SELECT pg_is_in_recovery()' 2>/dev/null"`);
+				if (postPromote.stdout.trim() !== 'f') {
+					console.error(`[PodgresSandbox] WARNING: pg_promote() did not resolve recovery mode`);
+				} else {
+					console.log(`[PodgresSandbox] pg_promote() succeeded — PG now read-write`);
+				}
+			}
+		} else {
+			// Not restored — just wait for PG to be ready
+			for (let i = 0; i < 30; i++) {
+				const ready = await this.exec(`su - postgres -c "pg_isready -h 127.0.0.1 -p ${PG_PORT} -q && echo ready || echo waiting"`);
+				if (ready.stdout.trim() === 'ready') break;
+				await new Promise((r) => setTimeout(r, 1000));
+			}
 		}
 
 		await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -c 'CREATE SCHEMA IF NOT EXISTS pg_stat_statements_schema; CREATE EXTENSION IF NOT EXISTS pg_stat_statements SCHEMA pg_stat_statements_schema;'"`);
@@ -723,7 +767,7 @@ exec /usr/local/bin/wal-g "$@"
 			const durationMs = Math.round(performance.now() - bridgeStart);
 
 			if (res.exitCode !== 0) {
-				writeQueryMetric(this.env as any, clientId, this.tier, 'error', durationMs, 0);
+				writeQueryMetric(this.env as any, clientId, this.tier, 'error', durationMs, 0, sql);
 				this.doState.waitUntil(
 					recordUsageDirect((this.env as Env).DB, clientId, this.tier, durationMs, 'error', 0)
 				);
@@ -732,10 +776,15 @@ exec /usr/local/bin/wal-g "$@"
 
 			const parsed = JSON.parse(res.stdout.trim());
 			const rowCount = parsed.rowCount ?? parsed.rows?.length ?? 0;
-			writeQueryMetric(this.env as any, clientId, this.tier, queryType, durationMs, rowCount);
+			writeQueryMetric(this.env as any, clientId, this.tier, queryType, durationMs, rowCount, sql);
 			this.doState.waitUntil(
 				recordUsageDirect((this.env as Env).DB, clientId, this.tier, durationMs, queryType, rowCount)
 			);
+
+			// Track storage on write queries (every write may change data size)
+			if (queryType === 'write' || queryType === 'multi') {
+				this.measureAndRecordStorage(clientId, db);
+			}
 
 			this.doState.waitUntil(
 				(this.env as Env).PG_STAT_QUEUE.send({ clientId, db, tier: this.tier })
@@ -744,7 +793,7 @@ exec /usr/local/bin/wal-g "$@"
 			return Response.json(parsed);
 		} catch (err: any) {
 			const durationMs = Math.round(performance.now() - bridgeStart);
-			writeQueryMetric(this.env as any, clientId, this.tier, 'error', durationMs, 0);
+			writeQueryMetric(this.env as any, clientId, this.tier, 'error', durationMs, 0, sql);
 			this.doState.waitUntil(
 				recordUsageDirect((this.env as Env).DB, clientId, this.tier, durationMs, 'error', 0)
 			);
@@ -761,6 +810,20 @@ exec /usr/local/bin/wal-g "$@"
 			slowestQueries: pgStatCache?.rows ?? [],
 			collectedAt: pgStatCache?.collectedAt ?? null,
 		});
+	}
+
+	private async measureAndRecordStorage(clientId: string, dbUser: string): Promise<void> {
+		try {
+			const res = await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d ${dbUser} -tAc 'SELECT pg_database_size(current_database());'"`);
+			const bytes = parseInt(res.stdout.trim(), 10);
+			if (!isNaN(bytes) && bytes > 0) {
+				this.doState.waitUntil(
+					recordStorageUsage((this.env as Env).DB, clientId, this.tier, bytes)
+				);
+			}
+		} catch {
+			// best-effort
+		}
 	}
 
 	private async handleUsage(request: Request): Promise<Response> {
@@ -885,7 +948,7 @@ exec /usr/local/bin/wal-g "$@"
 // Tier stubs — each maps to a different container instance_type + DO namespace
 export class PodgresSandboxFree extends PodgresSandboxBase {
 	protected tier = 'free';
-	sleepAfter = '5m';
+	sleepAfter = '30m';
 }
 
 export class PodgresSandboxStarter extends PodgresSandboxBase {

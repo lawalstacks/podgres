@@ -11442,7 +11442,12 @@ async function bootLocal(branchDir, name2) {
     console.log(`
 \x1B[36m[podgres]\x1B[0m Stopping...`);
     server.close();
+    try {
+      await db.exec("CHECKPOINT;");
+    } catch {
+    }
     await db.close();
+    await new Promise((r2) => setTimeout(r2, 200));
     process.exit(0);
   }, "cleanup");
   process.on("SIGINT", cleanup);
@@ -11475,6 +11480,7 @@ __name(resolveWorkerUrl, "resolveWorkerUrl");
 var import_pg = require("pg");
 var import_node_path2 = require("node:path");
 var import_node_os2 = require("node:os");
+var import_promises2 = require("node:fs/promises");
 
 // src/lib/introspect.ts
 async function introspectSchema(pool) {
@@ -11761,7 +11767,7 @@ function diffColumns(source, target) {
         type: "alter",
         name: name2,
         oldType: sourceCol.type,
-        newType: sourceCol.type
+        newType: targetCol.type
       });
     } else if (sourceCol.nullable !== targetCol.nullable || sourceCol.default !== targetCol.default) {
     }
@@ -11930,6 +11936,11 @@ function generateMigration(diff) {
   for (const table of diff.tables.filter((t3) => t3.type === "add")) {
     statements.push(...createTable(table));
   }
+  for (const table of diff.tables.filter((t3) => t3.type === "add")) {
+    for (const fk of table.foreignKeys) {
+      statements.push(addForeignKey(table.name, fk));
+    }
+  }
   for (const table of diff.tables.filter((t3) => t3.type === "alter")) {
     for (const col of table.columns.filter((c5) => c5.type === "add")) {
       statements.push(addColumn(table.name, col));
@@ -12028,9 +12039,6 @@ ALTER TABLE "public"."${table.name}" ADD PRIMARY KEY ("${table.primaryKey.column
   for (const idx of table.indexes) {
     stmts.push(addIndex(table.name, idx));
   }
-  for (const fk of table.foreignKeys) {
-    stmts.push(addForeignKey(table.name, fk));
-  }
   return stmts;
 }
 __name(createTable, "createTable");
@@ -12064,7 +12072,7 @@ function addForeignKey(tableName, fk) {
 __name(addForeignKey, "addForeignKey");
 function alterColumn(tableName, col) {
   return {
-    sql: `ALTER TABLE "public"."${tableName}" ALTER COLUMN "${col.name}" TYPE ${col.newType};`,
+    sql: `ALTER TABLE "public"."${tableName}" ALTER COLUMN "${col.name}" TYPE ${col.newType} USING "${col.name}"::${col.newType};`,
     risk: "WARNING",
     description: `Alter column "${col.name}" type on "${tableName}"`
   };
@@ -12173,15 +12181,9 @@ function dropEnum(e2) {
   };
 }
 __name(dropEnum, "dropEnum");
-function wrapInTransaction(statements) {
-  if (statements.length === 0) return "";
-  return `BEGIN;
-${statements.map((s6) => s6.sql).join("\n")}
-COMMIT;`;
-}
-__name(wrapInTransaction, "wrapInTransaction");
 
 // src/commands/merge.ts
+init_extensions();
 var BRANCHES_DIR2 = (0, import_node_path2.join)((0, import_node_os2.homedir)(), ".podgres", "branches");
 async function merge(config2, opts) {
   const source = opts.branch;
@@ -12214,10 +12216,52 @@ async function merge(config2, opts) {
       printPreview(statements, source, target);
       return { action: "preview", source, target, statements: statements.length };
     }
-    const sql = wrapInTransaction(statements);
+    const neededExtensions = await detectNeededExtensions(source);
+    if (neededExtensions.length > 0) {
+      const installedExtensions = await getCloudExtensions(targetUrl);
+      const createdExtensions = await provisionExtensions(targetUrl, neededExtensions, installedExtensions);
+      if (createdExtensions.length > 0) {
+        console.log(`\x1B[32m[podgres]\x1B[0m Installed extensions: ${createdExtensions.join(", ")}`);
+      }
+    }
     console.log(`\x1B[36m[podgres]\x1B[0m Applying ${statements.length} statement(s) to "${target}"...`);
-    await httpQuery(targetUrl, sql);
-    console.log(`\x1B[32m[podgres]\x1B[0m Migration applied successfully.`);
+    const errors = [];
+    for (let i3 = 0; i3 < statements.length; i3++) {
+      const stmt = statements[i3];
+      const pct = Math.round((i3 + 1) / statements.length * 100);
+      process.stdout.write(`\r\x1B[36m[podgres]\x1B[0m [${pct}%] ${i3 + 1}/${statements.length} ${stmt.description}...`);
+      try {
+        await httpQuery(targetUrl, `BEGIN;
+${stmt.sql}
+COMMIT;`);
+      } catch (err2) {
+        await httpQuery(targetUrl, "ROLLBACK;").catch(() => {
+        });
+        const msg = err2.message?.replace(/^HTTP.*?failed:\s*/, "") || String(err2);
+        errors.push({ index: i3, description: stmt.description, error: msg });
+        if (opts.stopOnError) {
+          console.log(`
+\x1B[31m[podgres]\x1B[0m Stopping on error at statement ${i3 + 1}/${statements.length}.`);
+          break;
+        }
+      }
+    }
+    process.stdout.write("\r" + " ".repeat(100) + "\r");
+    if (errors.length > 0) {
+      console.log(`\x1B[33m[podgres]\x1B[0m ${errors.length}/${statements.length} statement(s) failed:
+`);
+      for (const e2 of errors) {
+        console.log(`  \x1B[31m\u2717\x1B[0m [${e2.index + 1}] ${e2.description}`);
+        console.log(`    ${e2.error}
+`);
+      }
+    }
+    const applied = statements.length - errors.length;
+    if (applied === 0) {
+      console.log(`\x1B[31m[podgres]\x1B[0m All statements failed.`);
+      return { action: "error", source, target, message: `All ${statements.length} statements failed` };
+    }
+    console.log(`\x1B[32m[podgres]\x1B[0m ${applied}/${statements.length} statement(s) applied.`);
     if (opts.verify) {
       console.log(`\x1B[36m[podgres]\x1B[0m Verifying migration...`);
       const verifySchema = await introspectCloudSchema(targetUrl);
@@ -12233,10 +12277,10 @@ async function merge(config2, opts) {
     }
     if (opts.output) {
       const { writeFile: writeFile2 } = await import("node:fs/promises");
-      await writeFile2(opts.output, sql);
+      await writeFile2(opts.output, statements.map((s6) => s6.sql).join("\n"));
       console.log(`\x1B[36m[podgres]\x1B[0m Migration SQL written to ${opts.output}`);
     }
-    return { action: "applied", source, target, statements: statements.length, sql };
+    return { action: errors.length === 0 ? "applied" : "error", source, target, statements: applied, message: errors.length > 0 ? `${errors.length} statements failed` : void 0 };
   } finally {
     await sourcePool.end();
   }
@@ -12395,6 +12439,66 @@ function parsePgArray2(val) {
   return [];
 }
 __name(parsePgArray2, "parsePgArray");
+async function detectNeededExtensions(branch) {
+  const dumpPath = (0, import_node_path2.join)(BRANCHES_DIR2, branch, "dump.sql");
+  try {
+    const sql = await (0, import_promises2.readFile)(dumpPath, "utf-8");
+    return detectExtensions(sql);
+  } catch {
+    return [];
+  }
+}
+__name(detectNeededExtensions, "detectNeededExtensions");
+async function getCloudExtensions(u4) {
+  const endpoint = `${u4.workerUrl}/v1/databases/${u4.databaseId}/query`;
+  try {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${u4.apiKey}` },
+      body: JSON.stringify({ sql: `SELECT extname FROM pg_extension` }),
+      signal: AbortSignal.timeout(1e4)
+    });
+    if (!res.ok) return /* @__PURE__ */ new Set();
+    const data = await res.json();
+    const rows = data?.rows || [];
+    return new Set(rows.map((r2) => r2.extname));
+  } catch {
+    return /* @__PURE__ */ new Set();
+  }
+}
+__name(getCloudExtensions, "getCloudExtensions");
+async function provisionExtensions(u4, needed, installed) {
+  const created = [];
+  for (const ext of needed) {
+    if (installed.has(ext)) continue;
+    try {
+      await httpQuery(u4, `CREATE EXTENSION IF NOT EXISTS "${ext}";`);
+      created.push(ext);
+      continue;
+    } catch {
+    }
+    try {
+      await httpQuery(u4, `
+        DO $$ DECLARE r RECORD; BEGIN
+          FOR r IN SELECT p.proname, pg_get_function_identity_arguments(p.oid) as args
+            FROM pg_proc p JOIN pg_namespace n ON p.pronamespace = n.oid
+            WHERE n.nspname = 'public' AND p.proname LIKE '%${ext}%'
+          LOOP
+            EXECUTE 'DROP FUNCTION IF EXISTS public.' || quote_ident(r.proname) || '(' || r.args || ') CASCADE';
+          END LOOP;
+        END $$;`);
+      for (const t3 of [ext, "halfvec", "sparsevec"]) {
+        await httpQuery(u4, `DROP TYPE IF EXISTS public."${t3}" CASCADE;`).catch(() => {
+        });
+      }
+      await httpQuery(u4, `CREATE EXTENSION IF NOT EXISTS "${ext}";`);
+      created.push(ext);
+    } catch {
+    }
+  }
+  return created;
+}
+__name(provisionExtensions, "provisionExtensions");
 async function connectSource(branch, config2) {
   const localPath = (0, import_node_path2.join)(BRANCHES_DIR2, branch, "PGDATA");
   try {
@@ -12428,9 +12532,18 @@ __name(printPreview, "printPreview");
 var import_pg2 = require("pg");
 var import_node_path3 = require("node:path");
 var import_node_os3 = require("node:os");
-var import_promises2 = require("node:fs/promises");
+var import_promises3 = require("node:fs/promises");
 var import_node_child_process = require("node:child_process");
 var BRANCHES_DIR3 = (0, import_node_path3.join)((0, import_node_os3.homedir)(), ".podgres", "branches");
+var RETRYABLE_CODES = /* @__PURE__ */ new Set(["25006", "57P01", "57P02", "57P03", "08006", "08003"]);
+function isRetryable(err2) {
+  return RETRYABLE_CODES.has(err2.code);
+}
+__name(isRetryable, "isRetryable");
+function sleep(ms) {
+  return new Promise((r2) => setTimeout(r2, ms));
+}
+__name(sleep, "sleep");
 function resolveTargetUrl2(target, config2) {
   if (config2.databaseId && config2.apiKey && config2.url) {
     try {
@@ -12458,9 +12571,19 @@ async function getTableNames(pool) {
     FROM pg_class c
     JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE c.relkind = 'r' AND n.nspname = 'public'
+    GROUP BY c.relname
     ORDER BY c.relname
   `);
-  return res.rows.map((r2) => r2.table_name);
+  const tables = [];
+  for (const row of res.rows) {
+    const name2 = row.table_name;
+    try {
+      await pool.query(`SELECT 1 FROM "${name2}" LIMIT 0`);
+      tables.push(name2);
+    } catch {
+    }
+  }
+  return tables;
 }
 __name(getTableNames, "getTableNames");
 async function countRows(pool, tables) {
@@ -12472,6 +12595,24 @@ async function countRows(pool, tables) {
   return counts;
 }
 __name(countRows, "countRows");
+async function queryLocal(pool, sql) {
+  return pool.query(sql);
+}
+__name(queryLocal, "queryLocal");
+async function queryCloud(u4, sql) {
+  const res = await fetch(`${u4.workerUrl}/v1/databases/${u4.databaseId}/query`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${u4.apiKey}` },
+    body: JSON.stringify({ sql }),
+    signal: AbortSignal.timeout(12e4)
+  });
+  if (!res.ok) {
+    const err2 = await res.json().catch(() => ({ error: res.statusText }));
+    throw new Error(`Query failed: ${err2.error || res.status}`);
+  }
+  return res.json();
+}
+__name(queryCloud, "queryCloud");
 async function cloudQueryRaw(u4, sql) {
   const res = await fetch(`${u4.workerUrl}/v1/databases/${u4.databaseId}/query`, {
     method: "POST",
@@ -12556,6 +12697,8 @@ async function seed(config2, opts) {
   console.log(`\x1B[36m[podgres]\x1B[0m Clearing any stuck local transaction...`);
   await localPool.query("ROLLBACK;").catch(() => {
   });
+  await localPool.query("DISCARD ALL;").catch(() => {
+  });
   console.log(`\x1B[36m[podgres]\x1B[0m Connecting to cloud via WebSocket...`);
   const { Pool: CloudPool } = await import("@podgres/pg");
   const cloudPool = new CloudPool({
@@ -12576,38 +12719,77 @@ async function seed(config2, opts) {
     console.log(`\x1B[36m[podgres]\x1B[0m Local: ${localTotal} rows across ${tables.length} tables`);
     if (opts.truncate) {
       console.log(`\x1B[33m[podgres]\x1B[0m Truncating target tables...`);
-      const tableList = tables.map((t3) => `"${t3}"`).join(", ");
-      await cloudQueryRaw(cloudUrl, `TRUNCATE TABLE ${tableList} CASCADE;`);
-    }
-    console.log(`\x1B[36m[podgres]\x1B[0m Dumping data from "${source}"...`);
-    (0, import_node_child_process.execSync)(
-      `pg_dump --data-only --inserts -h localhost -p 5432 -U postgres -d ${source} -f "${dumpFile}"`,
-      { stdio: "pipe" }
-    );
-    const raw = await (0, import_promises2.readFile)(dumpFile, "utf-8");
-    const cleaned = raw.replace(/^\\.*$/gm, "").replace(/^SET .*$/gm, "").replace(/^SELECT pg_catalog\..*$/gm, "").replace(/^--.*$/gm, "").replace(/^\n+/gm, "\n").trim();
-    const statements = splitStatements2(cleaned).filter((s6) => s6.startsWith("INSERT"));
-    console.log(`\x1B[36m[podgres]\x1B[0m ${statements.length} INSERT statements to apply`);
-    let applied = 0;
-    let failed = 0;
-    const BATCH = 500;
-    for (let i3 = 0; i3 < statements.length; i3 += BATCH) {
-      const batch = statements.slice(i3, i3 + BATCH);
-      const tx = "BEGIN;\n" + batch.join("\n") + "\nCOMMIT;";
-      try {
-        await cloudPool.query(tx);
-        applied += batch.length;
-      } catch (e2) {
-        failed += batch.length;
-        console.error(`
-\x1B[31m[podgres]\x1B[0m Batch failed: ${e2.message}`);
+      for (const table of tables) {
+        await cloudQueryRaw(cloudUrl, `TRUNCATE TABLE "${table}" CASCADE;`).catch(() => {
+        });
       }
-      process.stdout.write(`\r\x1B[36m[podgres]\x1B[0m ${applied}/${statements.length} statements...`);
     }
-    process.stdout.write("\n");
+    let applied = 0;
     const ms = Date.now() - startTime;
-    if (opts.verify) {
-      console.log(`\x1B[36m[podgres]\x1B[0m Verifying data...`);
+    if (!opts.verifyOnly) {
+      console.log(`\x1B[36m[podgres]\x1B[0m Dumping data from "${source}"...`);
+      (0, import_node_child_process.execSync)(
+        `pg_dump --data-only --inserts -h localhost -p 5432 -U postgres -d ${source} -f "${dumpFile}"`,
+        { stdio: "pipe" }
+      );
+      const raw = await (0, import_promises3.readFile)(dumpFile, "utf-8");
+      const cleaned = raw.replace(/^\\.*$/gm, "").replace(/^SET .*$/gm, "").replace(/^SELECT pg_catalog\..*$/gm, "").replace(/^--.*$/gm, "").replace(/^\n+/gm, "\n").trim();
+      const statements = splitStatements2(cleaned).filter((s6) => s6.startsWith("INSERT"));
+      console.log(`\x1B[36m[podgres]\x1B[0m ${statements.length} INSERT statements to apply`);
+      let failed = 0;
+      const BATCH = 500;
+      const MAX_RETRIES = 3;
+      for (let i3 = 0; i3 < statements.length; i3 += BATCH) {
+        const batch = statements.slice(i3, i3 + BATCH);
+        const tx = "BEGIN;\n" + batch.join("\n") + "\nCOMMIT;";
+        let success = false;
+        for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+          try {
+            await cloudPool.query(tx);
+            applied += batch.length;
+            success = true;
+            break;
+          } catch (e2) {
+            if (isRetryable(e2) && attempt < MAX_RETRIES) {
+              const delay = Math.min(500 * 2 ** attempt, 5e3);
+              process.stdout.write(`
+\x1B[33m[podgres]\x1B[0m Retryable error ${e2.code}, waiting ${delay}ms...`);
+              await sleep(delay);
+              continue;
+            }
+            failed += batch.length;
+            console.error(`
+\x1B[31m[podgres]\x1B[0m Batch failed: ${e2.message}`);
+            break;
+          }
+        }
+        process.stdout.write(`\r\x1B[36m[podgres]\x1B[0m ${applied}/${statements.length} statements...`);
+      }
+      process.stdout.write("\n");
+      console.log(`\x1B[36m[podgres]\x1B[0m Resetting sequences...`);
+      for (const table of tables) {
+        try {
+          const seq = await queryLocal(localPool, `SELECT pg_get_serial_sequence('"${table}"', c.column_name) AS seq FROM information_schema.columns c WHERE c.table_name = '${table}' AND c.table_schema = 'public' AND c.column_default LIKE 'nextval%' LIMIT 1;`);
+          if (seq?.rows?.[0]?.seq) {
+            const seqName = seq.rows[0].seq.replace("public.", "");
+            const max = await queryCloud(cloudUrl, `SELECT COALESCE(MAX("${table}".*::regclass::regclass), 0) AS max FROM "${table}"`);
+            if (max?.rows?.[0]?.max) {
+              await cloudQueryRaw(cloudUrl, `SELECT setval('${seq.name}', ${max.rows[0].max});`);
+            }
+          }
+        } catch {
+        }
+      }
+      if (failed > 0) {
+        console.error(`\x1B[31m[podgres]\x1B[0m ${failed} statements failed`);
+        return { tables: tables.length, rows: applied, ms, verified: false, mismatches: [`${failed} statements failed`] };
+      }
+    } else {
+      console.log(`\x1B[36m[podgres]\x1B[0m Verify-only mode \u2014 skipping dump/insert`);
+      applied = localTotal;
+    }
+    if (opts.verify || opts.deepVerify) {
+      console.log(`\x1B[36m[podgres]\x1B[0m Verifying row counts...`);
       const cloudCounts = await countRowsCloud(cloudUrl, tables);
       const mismatches = [];
       for (const table of tables) {
@@ -12618,18 +12800,56 @@ async function seed(config2, opts) {
         }
       }
       if (mismatches.length === 0) {
-        console.log(`\x1B[32m[podgres]\x1B[0m Verification passed. All ${tables.length} tables match.`);
-        return { tables: tables.length, rows: applied, ms, verified: true };
+        console.log(`\x1B[32m[podgres]\x1B[0m Row count verification passed. All ${tables.length} tables match.`);
       } else {
-        console.log(`\x1B[31m[podgres]\x1B[0m Verification FAILED \u2014 ${mismatches.length} mismatch(es):`);
+        console.log(`\x1B[31m[podgres]\x1B[0m Row count verification FAILED \u2014 ${mismatches.length} mismatch(es):`);
         for (const m7 of mismatches) console.log(`  \x1B[31m\u2717\x1B[0m ${m7}`);
         return { tables: tables.length, rows: applied, ms, verified: false, mismatches };
+      }
+    }
+    if (opts.deepVerify) {
+      console.log(`\x1B[36m[podgres]\x1B[0m Deep verifying data checksums...`);
+      const deepMismatches = [];
+      for (let i3 = 0; i3 < tables.length; i3++) {
+        const table = tables[i3];
+        if ((localCounts[table] || 0) === 0) continue;
+        process.stdout.write(`\r\x1B[36m[podgres]\x1B[0m [${Math.round((i3 + 1) / tables.length * 100)}%] Checking "${table}"...`);
+        try {
+          const checksumSql = `SELECT md5(string_agg(CAST(row(t.*) AS text), '' ORDER BY 1)) AS checksum FROM ${table} t`;
+          let localHash, cloudHash;
+          try {
+            await localPool.query("ROLLBACK;").catch(() => {
+            });
+            localHash = await queryLocal(localPool, checksumSql);
+          } catch {
+            await localPool.query("ROLLBACK;").catch(() => {
+            });
+            throw new Error("local query failed (phantom table?)");
+          }
+          cloudHash = await queryCloud(cloudUrl, checksumSql);
+          const localCksum = localHash?.rows?.[0]?.checksum || "";
+          const cloudCksum = cloudHash?.rows?.[0]?.checksum || "";
+          if (localCksum !== cloudCksum) {
+            deepMismatches.push(`${table}: local=${localCksum.slice(0, 12)} cloud=${cloudCksum.slice(0, 12)}`);
+          }
+        } catch (err2) {
+          deepMismatches.push(`${table}: checksum error \u2014 ${err2.message}`);
+        }
+      }
+      process.stdout.write("\r" + " ".repeat(80) + "\r");
+      if (deepMismatches.length === 0) {
+        console.log(`\x1B[32m[podgres]\x1B[0m Deep verification passed. All data checksums match.`);
+        return { tables: tables.length, rows: applied, ms, verified: true, deepVerified: true };
+      } else {
+        console.log(`\x1B[31m[podgres]\x1B[0m Deep verification FAILED \u2014 ${deepMismatches.length} mismatch(es):`);
+        for (const m7 of deepMismatches) console.log(`  \x1B[31m\u2717\x1B[0m ${m7}`);
+        return { tables: tables.length, rows: applied, ms, verified: true, deepVerified: false, deepMismatches };
       }
     }
     console.log(`\x1B[32m[podgres]\x1B[0m Seeded via pg_dump in ${ms}ms`);
     return { tables: tables.length, rows: applied, ms };
   } finally {
-    await (0, import_promises2.unlink)(dumpFile).catch(() => {
+    await (0, import_promises3.unlink)(dumpFile).catch(() => {
     });
     await localPool.end();
     await cloudPool.end();
@@ -12675,7 +12895,8 @@ async function main() {
   const rollback = hasFlag("rollback");
   const excludeTable = parseFlag("exclude-table");
   const excludeDataTable = parseFlag("exclude-data-table");
-  const skipMigrations = command === "dev" || command === "merge";
+  const stopOnError = hasFlag("stop-on-error");
+  const skipMigrations = command === "dev" || command === "merge" || command === "seed";
   const config2 = loadConfig(cwd, url, dir, skipMigrations);
   if (!skipMigrations) {
     console.log(`\x1B[36m[podgres]\x1B[0m ORM: ${config2.orm}`);
@@ -12752,7 +12973,8 @@ async function main() {
         verify,
         rollback,
         excludeTable,
-        excludeDataTable
+        excludeDataTable,
+        stopOnError
       });
       if (result.action === "error") {
         console.error(`\x1B[31m[podgres]\x1B[0m ${result.message}`);
@@ -12763,13 +12985,20 @@ async function main() {
     case "seed": {
       const truncate = hasFlag("truncate");
       const verifySeed = hasFlag("verify");
+      const deepVerify = hasFlag("deep-verify");
+      const verifyOnly = hasFlag("verify-only");
       const result = await seed(config2, {
         branch,
         into,
         truncate,
-        verify: verifySeed
+        verify: verifySeed || deepVerify,
+        deepVerify,
+        verifyOnly
       });
       if (result.mismatches && result.mismatches.length > 0) {
+        process.exit(1);
+      }
+      if (result.deepMismatches && result.deepMismatches.length > 0) {
         process.exit(1);
       }
       break;
@@ -12815,8 +13044,10 @@ Options:
   --rollback                  Generate rollback SQL (merge only)
   --exclude-table <tables>    Skip tables in diff (merge only)
   --exclude-data-table <tables>  Skip data diff for tables (merge only)
+  --stop-on-error             Halt on first failed statement (merge only)
   --truncate                 Truncate target tables before seeding (seed only)
-  --batch <size>             Rows per INSERT batch (seed only, default: 1000)
+  --verify                    Verify row counts after seeding (seed only)
+  --deep-verify               Verify data checksums after seeding (seed only)
   --help                      Show this help
 
 Workflow:
