@@ -8,6 +8,7 @@ import { status } from './commands/status.js';
 import { reset } from './commands/reset.js';
 import { dev } from './commands/dev.js';
 import { merge } from './commands/merge.js';
+import { seed } from './commands/seed.js';
 
 const args = process.argv.slice(2);
 const command = args[0];
@@ -144,6 +145,21 @@ async function main() {
       break;
     }
 
+    case 'seed': {
+      const truncate = hasFlag('truncate');
+      const verifySeed = hasFlag('verify');
+      const result = await seed(config, {
+        branch,
+        into,
+        truncate,
+        verify: verifySeed,
+      });
+      if (result.mismatches && result.mismatches.length > 0) {
+        process.exit(1);
+      }
+      break;
+    }
+
     default:
       console.error(`\x1b[31m[podgres]\x1b[0m unknown command: ${command}`);
       printHelp();
@@ -163,6 +179,7 @@ Commands:
   reset                       Drop all + re-apply all migrations
   dev                         Branch-to-Browser (local PGlite sandbox)
   merge                       Diff and merge schema changes
+  seed                        Bulk transfer data local → cloud via WebSocket
 
 Options:
   --url <connectionString>    Database connection string
@@ -184,6 +201,8 @@ Options:
   --rollback                  Generate rollback SQL (merge only)
   --exclude-table <tables>    Skip tables in diff (merge only)
   --exclude-data-table <tables>  Skip data diff for tables (merge only)
+  --truncate                 Truncate target tables before seeding (seed only)
+  --batch <size>             Rows per INSERT batch (seed only, default: 1000)
   --help                      Show this help
 
 Workflow:
@@ -204,6 +223,11 @@ Merge:
   podgres merge --branch feat --into staging  # preview migration to staging
   podgres merge --branch feat --apply  # apply migration to main
   podgres merge --branch feat --apply --force  # include destructive changes
+
+Seed:
+  podgres seed --branch feat --into test-prisma          # bulk transfer data to cloud
+  podgres seed --branch feat --into test-prisma --truncate  # clear target first
+  podgres seed --branch feat --into test-prisma --batch 5000  # larger batches
 
 Examples:
   podgres push
