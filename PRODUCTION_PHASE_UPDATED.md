@@ -298,6 +298,20 @@ No other Postgres provider has built-in AI processing on row changes. Developers
 | 12 | D1 billing (usageHourly, balances, computeHours, recordUsage) | ✅ Done |
 | 13 | Tier types extracted to tiers.ts | ✅ Done |
 | 14 | TIER_SPEC.md published | ✅ Done |
+| 15 | AE slowest queries: fixed response parsing (`data` not `result`), removed ORDER BY (AE 422), sort in JS | ✅ Done |
+| 16 | AE blob4 fingerprint: SQL text stored in blob4 for query identification | ✅ Done |
+| 17 | Storage tracking: recordStorageUsage() via pg_database_size() | ✅ Done |
+| 18 | Disk guard: physical disk measurement via df + tier-based limits (80% soft / 95% hard) | ✅ Done |
+| 19 | Disk info in /health, /usage, and query response headers (X-Disk-*) | ✅ Done |
+| 20 | Free tier sleepAfter changed from 5m to 30m | ✅ Done |
+| 21 | pgBackRest config: zstd compression, delta restore, bundle mode, async archiving | ✅ Done |
+| 22 | Health endpoint verifies read-write (pg_is_in_recovery check) | ✅ Done |
+| 23 | DO force-promote after recovery (pg_promote with 60s timeout) | ✅ Done |
+| 24 | Seed command retry with exponential backoff on transient PG errors | ✅ Done |
+| 25 | Dev server: CHECKPOINT before close + 200ms delay for data persistence | ✅ Done |
+| 26 | WAL optimization: archive_timeout=30, process-max=4, repo1-hardlink=y, wal_keep_size=256 | ✅ Done |
+| 27 | Restore optimization: process-max=4 (2x faster), recovery wait 60s (was 120s) | ✅ Done |
+| 28 | Disk guard fix: /usage endpoint now uses tier limit denominator (not physical disk) | ✅ Done |
 
 ### Phase 3 — Production Grade Demo ✅ DONE
 
@@ -330,7 +344,7 @@ No other Postgres provider has built-in AI processing on row changes. Developers
 |---|------|--------|--------|
 | 29 | Worker endpoint: pg_dump streaming → R2 upload | 1 day | ✅ Done |
 | 30 | CLI `podgres dev --branch` — download snapshot + PGlite + pg-gateway | 2 days | ✅ Done |
-| 31 | CLI `podgres merge --branch` — diff local vs original + generate migration SQL | 2-3 days | 🔜 Future |
+| 31 | CLI `podgres merge --branch` — diff local vs cloud + generate migration SQL + apply | 2-3 days | ✅ Done |
 | 32 | PITR streaming: `--pitr <timestamp>` flag (stop PG → pgBackRest restore → pg_dump → stream) | 1-2 days | 🔜 Future |
 | 33 | PII masking: `--mask <table:col1,col2>` flag (post-restore SQL redaction) | 1-2 days | ✅ Done |
 | 34 | Local branch management: `--list`, `--delete`, `--reuse` | 1 day | ✅ Done |
@@ -338,6 +352,19 @@ No other Postgres provider has built-in AI processing on row changes. Developers
 | 36 | Extension registry: vector, postgis, pg_textsearch, pg_hashids, pg_ivm, pg_uuidv7, pgtap, age | 1 day | ✅ Done |
 | 37 | Branch-named connection string: `postgresql://postgres@localhost:5432/<branch>` | 0.5 day | ✅ Done |
 | 38 | `@podgres/cli@0.5.0` published to npm | 0.5 day | ✅ Done |
+| 39 | CLI `podgres seed --branch` — pg_dump data-only → bulk INSERT via WebSocket + truncate + verify | 1-2 days | ✅ Done |
+| 40 | CLI `podgres seed --verify-only` — skip dump/insert, verify existing data | 0.5 day | ✅ Done |
+| 41 | CLI `podgres seed --deep-verify` — md5 checksums per table for corruption detection | 1 day | ✅ Done |
+| 42 | Merge: ALTER COLUMN TYPE with USING clause for type casting | 0.5 day | ✅ Done |
+| 43 | Merge: FK dependency ordering (CREATE TABLE before ALTER TABLE FKs) | 0.5 day | ✅ Done |
+| 44 | Merge: Extension auto-provisioning (CREATE EXTENSION from local dump) | 1 day | ✅ Done |
+| 45 | Merge: Per-statement execution with individual transaction rollback | 0.5 day | ✅ Done |
+| 46 | Merge: `--stop-on-error` flag | 0.5 day | ✅ Done |
+| 47 | PGlite: 256MB initialMemory + chunked SQL restore (5MB chunks) for large dumps | 1 day | ✅ Done |
+| 48 | PGlite: CHECKPOINT before close + 200ms delay for data persistence | 0.5 day | ✅ Done |
+| 49 | Auto-port finding for pg-gateway (5432-5450 range) | 0.5 day | ✅ Done |
+| 50 | Disk guard: physical disk measurement + tier-based limits (80% soft, 95% hard) | 1 day | ✅ Done |
+| 51 | Disk info in /health, /usage, and query response headers | 0.5 day | ✅ Done |
 
 #### Architecture — Full Flow
 

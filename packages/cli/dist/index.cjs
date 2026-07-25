@@ -11412,7 +11412,7 @@ async function bootLocal(branchDir, name2) {
     extensions
   });
   await db.waitReady;
-  console.log(`\x1B[36m[podgres]\x1B[0m Starting pg-gateway on localhost:5432...`);
+  console.log(`\x1B[36m[podgres]\x1B[0m Starting pg-gateway...`);
   const server = (0, import_node_net.createServer)(async (socket) => {
     await A3(socket, {
       serverVersion: "16.3 (PGlite)",
@@ -11428,10 +11428,32 @@ async function bootLocal(branchDir, name2) {
     socket.on("end", () => {
     });
   });
-  await new Promise((resolve2) => {
-    server.listen(5432, () => resolve2());
+  const PORT = await new Promise((resolve2, reject) => {
+    let port = 5432;
+    const tryPort = /* @__PURE__ */ __name(() => {
+      const s6 = (0, import_node_net.createServer)();
+      s6.on("error", (err2) => {
+        if (err2.code === "EADDRINUSE") {
+          port++;
+          if (port > 5450) {
+            reject(new Error("No available port found (5432-5450)"));
+          } else {
+            tryPort();
+          }
+        } else {
+          reject(err2);
+        }
+      });
+      s6.listen(port, () => {
+        s6.close(() => resolve2(port));
+      });
+    }, "tryPort");
+    tryPort();
   });
-  const connStr = `postgresql://postgres@localhost:5432/${name2}`;
+  await new Promise((resolve2) => {
+    server.listen(PORT, () => resolve2());
+  });
+  const connStr = `postgresql://postgres@localhost:${PORT}/${name2}`;
   console.log(`
 \x1B[32m[podgres]\x1B[0m Branch '${name2}' live at:`);
   console.log(`\x1B[32m  ${connStr}\x1B[0m`);

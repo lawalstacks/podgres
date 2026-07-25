@@ -7,6 +7,41 @@ import { fromNodeSocket } from 'pg-gateway/node';
 import type { PodgresConfig } from '../lib/config.js';
 import { loadExtensions } from '../lib/extensions.js';
 
+/**
+ * Dev Command — Local Development Server
+ *
+ * PURPOSE: Run a local Postgres-compatible server via PGlite WASM, serving
+ * branch data on localhost:5432 (auto-incrementing port on EADDRINUSE).
+ *
+ * ARCHITECTURE:
+ * 1. Download branch SQL dump from cloud (R2 via Worker GET endpoint)
+ * 2. Save to ~/.podgres/branches/{branch}/dump.sql
+ * 3. Boot PGlite WASM instance with 256MB initial memory
+ * 4. Restore via chunked execution (5MB chunks, line-bounded)
+ * 5. Start pg-gateway TCP server on localhost:5432
+ * 6. Client connects via standard Postgres protocol (psql, Prisma, etc.)
+ *
+ * WASM RESTORE:
+ * - 45MB SQL dumps can overflow WASM memory
+ * - Solution: split into 5MB chunks, execute sequentially
+ * - Each chunk split on newline boundaries (no mid-statement breaks)
+ * - 256MB initial memory prevents OOM for large datasets
+ *
+ * PORT HANDLING:
+ * - Tries 5432 first, then 5433-5450 on EADDRINUSE
+ * - Logs actual port in connection string for client config
+ *
+ * CLEANUP:
+ * - CHECKPOINT before db.close() ensures WAL flush
+ * - 200ms delay before process.exit(0) for disk write completion
+ *
+ * FLAGS:
+ * --branch <name> → Start dev server for branch
+ * --reuse         → Skip re-download, use existing local PGDATA
+ * --list          → List all local branches
+ * --delete <name> → Delete local branch data
+ * --mask <role>   → Override Postgres role (default: postgres)
+ */
 const BRANCHES_DIR = join(homedir(), '.podgres', 'branches');
 
 export interface DevOpts {
@@ -212,7 +247,7 @@ async function bootLocal(branchDir: string, name: string): Promise<DevResult> {
 
 	await db.waitReady;
 
-	console.log(`\x1b[36m[podgres]\x1b[0m Starting pg-gateway on localhost:5432...`);
+	console.log(`\x1b[36m[podgres]\x1b[0m Starting pg-gateway...`);
 
 	const server = createServer(async (socket) => {
 		await fromNodeSocket(socket, {
@@ -230,11 +265,35 @@ async function bootLocal(branchDir: string, name: string): Promise<DevResult> {
 		socket.on('end', () => {});
 	});
 
-	await new Promise<void>((resolve) => {
-		server.listen(5432, () => resolve());
+	// Auto-find available port starting from 5432
+	const PORT = await new Promise<number>((resolve, reject) => {
+		let port = 5432;
+		const tryPort = () => {
+			const s = createServer();
+			s.on('error', (err: any) => {
+				if (err.code === 'EADDRINUSE') {
+					port++;
+					if (port > 5450) {
+						reject(new Error('No available port found (5432-5450)'));
+					} else {
+						tryPort();
+					}
+				} else {
+					reject(err);
+				}
+			});
+			s.listen(port, () => {
+				s.close(() => resolve(port));
+			});
+		};
+		tryPort();
 	});
 
-	const connStr = `postgresql://postgres@localhost:5432/${name}`;
+	await new Promise<void>((resolve) => {
+		server.listen(PORT, () => resolve());
+	});
+
+	const connStr = `postgresql://postgres@localhost:${PORT}/${name}`;
 
 	console.log(`\n\x1b[32m[podgres]\x1b[0m Branch '${name}' live at:`);
 	console.log(`\x1b[32m  ${connStr}\x1b[0m`);

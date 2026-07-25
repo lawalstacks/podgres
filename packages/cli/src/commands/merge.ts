@@ -8,6 +8,46 @@ import { diffSchema, hasDestructiveChanges } from '../lib/diff.js';
 import { generateMigration } from '../lib/sql-gen.js';
 import { detectExtensions } from '../lib/extensions.js';
 
+/**
+ * Merge Command — Schema Diff & Migration
+ *
+ * PURPOSE: Compare local branch schema with cloud database, generate DDL migration,
+ * and optionally apply it. Production-grade schema synchronization.
+ *
+ * ARCHITECTURE:
+ * 1. Introspect local branch via TCP (pg on localhost:5432)
+ * 2. Introspect cloud via single HTTP query (CLOUD_INTROSPECT_SQL — no N+1)
+ * 3. Diff schemas (tables, columns, indexes, views, functions, enums)
+ * 4. Generate ordered DDL statements (18-step dependency-aware migration)
+ * 5. Auto-provision missing extensions from local branch SQL dump
+ * 6. Apply per-statement with individual transactions (progress reporting)
+ * 7. Verify schemas match post-apply
+ *
+ * MIGRATION ORDER (18 steps):
+ * 1. Create enums → 2. Create tables → 3. Add FKs to new tables
+ * 4. Add columns → 5. Add indexes → 6. Add FKs to alter tables
+ * 7. Alter columns (type USING) → 8. Alter PKs → 9. Drop FKs
+ * 10. Drop indexes → 11. Drop columns → 12. Create/alter views
+ * 13. Create/alter functions → 14. Alter enums → 15. Drop views
+ * 16. Drop functions → 17. Drop tables → 18. Drop enums
+ *
+ * FLAGS:
+ * --apply        → Execute migration against cloud database
+ * --force        → Apply destructive changes (DROP TABLE, DROP COLUMN)
+ * --stop-on-error → Halt on first failed statement
+ * --verify       → Re-introspect cloud after apply, confirm identical
+ * --diff         → Show SQL diff without applying
+ * --exclude-table → Skip specific tables during introspection
+ *
+ * PERFORMANCE:
+ * - Per-statement transactions: failed statements don't block subsequent ones
+ * - Single HTTP query for cloud introspection (not N+1)
+ * - AbortSignal.timeout(30s) on all cloud fetch calls
+ *
+ * KNOWN LIMITATIONS:
+ * - pgvector function overloads always show as diffs (different arg types)
+ * - No automatic conflict resolution (manual override required)
+ */
 const BRANCHES_DIR = join(homedir(), '.podgres', 'branches');
 
 export interface MergeOpts {

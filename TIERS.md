@@ -58,7 +58,7 @@ All tiers run on `standard-1` but are capped differently in software:
 | Feature | free | starter | pro | business | enterprise |
 |---------|------|---------|-----|----------|------------|
 | **Instance type** | standard-1 | standard-1 | standard-1 | standard-1 | standard-1 |
-| **Sleep after** | 5 min | 30 min | 2 hr | never | never |
+| **Sleep after** | 30 min | 30 min | 2 hr | never | never |
 | **Max storage** | 500 MB | 2 GB | 8 GB | 8 GB | 8 GB |
 | **Max connections** | 10 | 25 | 50 | 50 | 50 |
 | **Extensions** | All | All | All | All | All |
@@ -67,9 +67,21 @@ All tiers run on `standard-1` but are capped differently in software:
 
 ### Enforcement mechanisms
 - **Sleep**: `sleepAfter` property on the Sandbox class (already exists)
-- **Storage**: track via `SELECT pg_database_size()` or D1 metadata — reject writes at sql-bridge level when exceeded
+- **Storage**: physical disk measured via `df -BM /var/lib/postgresql/data`. Compared against `TIERS[tier].diskMB` (not physical disk total). Reject writes at 80%, all queries at 95%. Response headers include `X-Disk-Used-MB`, `X-Disk-Limit-MB`, `X-Disk-Percent`.
 - **Connections**: `max_connections` in `postgresql.conf` per tier
 - **Rate limit**: check counter in DO storage before allowing query
+
+### Disk Guard behavior
+
+| Threshold | Behavior |
+|-----------|----------|
+| < 80% | Normal operation |
+| 80–94% | Writes paused (HTTP 507), reads still allowed |
+| ≥ 95% | All queries blocked, upgrade required |
+
+**Key**: Percentage is calculated as `disk.usedMB / TIERS[tier].diskMB`, NOT `disk.usedMB / disk.totalMB`. This ensures users get their full tier allocation (e.g., 4GB for free) before writes are paused, regardless of actual VM disk size.
+
+Physical disk (PGDATA + WAL + pgBackRest archives) is always larger than logical DB size (`pg_database_size()`). A 200MB logical database can consume 1-2GB physical disk with heavy write activity.
 
 ---
 

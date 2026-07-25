@@ -4,6 +4,34 @@ import { drizzle } from 'drizzle-orm/d1';
 import { eq, sql } from 'drizzle-orm';
 import { PRICING, type Tier } from './tiers';
 
+/**
+ * Billing & Usage Tracking Module
+ *
+ * PURPOSE: Tracks compute usage, storage, and balances for pay-per-use billing.
+ * All billing operations use D1 (SQLite) for ACID transactions and persistence.
+ *
+ * DATA MODEL:
+ * - usageHourly: Per-hour query metrics (cpuMs, queryCount, readCount, writeCount, etc.)
+ * - balances: User balance (balanceUsd, freeHoursUsed, dayPassActive)
+ * - computeHours: Individual compute sessions (start, end, duration, cost)
+ *
+ * BILLING FLOW:
+ * 1. Every query → recordUsage() → increment hourly counters in D1
+ * 2. Every query → canRunQuery() → check balance/free hours/day pass
+ * 3. Container start → recordComputeSession() → charge hourly rate
+ * 4. Free hours deducted first, then balance, then day pass
+ *
+ * PRICING (per hour):
+ * - Free: $0.008/hr, 50 free hours/month
+ * - Starter: $0.015/hr
+ * - Pro: $0.030/hr
+ * - Business: $0.060/hr
+ * - Enterprise: $0.120/hr
+ *
+ * DISK STORAGE:
+ * - recordStorageUsage() tracks pg_database_size() after write queries
+ * - Used for billing and monitoring (not enforcement — disk guard uses physical disk)
+ */
 export type QueryType = 'read' | 'write' | 'multi' | 'error';
 
 export interface UsageRecord {
@@ -163,6 +191,7 @@ export async function getUsageSummary(
 	totalErrors: number;
 	totalCpuMs: number;
 	hourly: HourlyUsage[];
+	disk?: { usedMB: number; totalMB: number; percent: number; limitMB: number; warning: string | null };
 }> {
 	const hourly = await getUsage(db, clientId, 168);
 	const totalQueries = hourly.reduce((s, h) => s + h.queryCount, 0);
