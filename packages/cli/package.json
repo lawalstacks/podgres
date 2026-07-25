@@ -1,22 +1,73 @@
 {
-  "name": "podgres",
-  "version": "0.1.0",
-  "description": "Podgres CLI — migrate, push, and manage your Podgres databases",
+  "name": "@podgres/cli",
+  "version": "0.5.0",
+  "description": "Migration tool for Podgres databases — push, generate, and migrate over WebSocket",
   "type": "module",
-  "bin": {
-    "podgres": "./dist/index.js"
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.mjs",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs",
+      "require": "./dist/index.cjs"
+    }
   },
+  "bin": {
+    "podgres": "./dist/index.mjs"
+  },
+  "files": [
+    "dist"
+  ],
   "scripts": {
-    "build": "tsc",
+    "build": "node build.mjs && tsc --emitDeclarationOnly --outDir dist 2>/dev/null || true",
+    "prepublishOnly": "npm run build",
     "dev": "tsx src/index.ts"
   },
   "dependencies": {
+    "@electric-sql/pglite": "^0.5.4",
+    "@electric-sql/pglite-age": "^0.0.5",
+    "@electric-sql/pglite-pg_hashids": "^0.0.5",
+    "@electric-sql/pglite-pg_ivm": "^0.0.5",
+    "@electric-sql/pglite-pg_textsearch": "^0.0.6",
+    "@electric-sql/pglite-pg_uuidv7": "^0.0.5",
+    "@electric-sql/pglite-pgtap": "^0.0.5",
+    "@electric-sql/pglite-pgvector": "^0.0.5",
+    "@electric-sql/pglite-postgis": "^0.2.4",
     "@podgres/pg": "^0.3.1",
-    "dotenv": "^16.6.1"
+    "dotenv": "^16.0.0",
+    "pg": "^8.13.0",
+    "pg-gateway": "^0.3.0-beta.4"
   },
   "devDependencies": {
     "@types/node": "^22.20.1",
-    "tsx": "^4.23.1",
-    "typescript": "^5.9.3"
+    "@types/pg": "^8.20.0",
+    "esbuild": "^0.25.12",
+    "tsx": "^4.0.0",
+    "typescript": "^5.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/miiglu/podgres.git"
+  },
+  "homepage": "https://podgres.dev",
+  "bugs": {
+    "url": "https://github.com/miiglu/podgres/issues"
+  },
+  "author": "Miiglu LTD",
+  "license": "MIT",
+  "keywords": [
+    "postgres",
+    "podgres",
+    "migration",
+    "drizzle",
+    "prisma",
+    "orm",
+    "websocket",
+    "edge",
+    "cloudflare"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
   }
 }

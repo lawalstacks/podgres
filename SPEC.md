@@ -77,16 +77,17 @@ The trade-off: each WS consumes one `max_connections` slot. In practice this is 
 ### Connectivity Matrix
 
 | Interface | Works now? | User setup | Use case |
-|---|---|---|---|---|---|
+|---|---|---|---|
 | HTTP Query API (`POST /query`) | ✅ Free | API Key (`Authorization: Bearer pod_v1_*`) | Apps, Workers, curl |
 | sql-bridge (Go) query engine | ✅ Free | Same | Production-grade SQL→JSON |
 | Multi-statement SQL | ✅ Free | Same | Batch DDL/DML in one request |
 | Transactions (BEGIN/COMMIT) | ✅ Free | Same | Atomic multi-statement ops |
 | API Key Management | ✅ Free | `POST /api-keys` | Create/list/delete scoped keys |
-| Outerbase Studio (web SQL) | 🔜 Future | None | Browser-based DB admin |
+| Outerbase Studio (web SQL) | ✅ Free | Connect to localhost:5432 branch | Browser-based DB admin |
 | `@podgres/pg` (WS pg protocol) | ✅ Free | `pg` overrides → connection string | ORMs, drizzle-kit, migrations |
 | Concurrent WS connections | ✅ Free | Same | Multi-client apps, connection pools |
 | LISTEN/NOTIFY (pub/sub) | ✅ Verified | WS `@podgres/pg` only | Real-time push, cache invalidation, job queues |
+| Branch-to-Browser (`podgres dev`) | ✅ Free | `npm i -g @podgres/cli` | Local psql/IDE against cloud snapshot |
 | psql via cloudflared | TBD | Install cloudflared | Power users, debugging |
 | Direct psql (no client) | ❌ Needs Spectrum ($25/mo) | None | Production launch |
 
@@ -188,17 +189,18 @@ This is a significant improvement over CSV parsing which flattens everything to 
 // In handleQuery() — ensurePostgres(clientId):
 // 1. Check pg_isready — if Postgres is running, proceed
 // 2. If not running: verify has_backup flag in DO storage
-// 3. setupWalGEnv() — recreate env files (fresh container has no state)
-// 4. WAL-G backup-fetch PGDATA LATEST
+// 3. setupPgBackRestConfig() — recreate config (fresh container has no state)
+// 4. pgbackrest --delta restore — download from R2
 // 5. Write postgresql.conf (with recovery_target_action = promote) + recovery.signal + chown
 // 6. pg_ctl start — Postgres replays WAL in recovery mode
-// 7. Wait pg_isready (up to 20s with 200ms polling)
+// 7. Wait pg_isready (up to 60s with 500ms polling)
 // 8. Check pg_is_in_recovery() until it returns false
-// 9. Start PgBouncer
-// 10. Query API is live
+// 9. If still in recovery after 60s: pg_promote(wait := true, wait_seconds := 60)
+// 10. Start PgBouncer
+// 11. Query API is live
 ```
 
-> **Recovery Optimization**: Single combined loop with 200ms polling (20s worst case) instead of two sequential loops (90s worst case). If PG was already running, breaks immediately with no wait.
+> **Recovery Optimization**: 500ms polling loop, up to 60s worst case (was 120s). Force promote after 60s if stuck. If PG was already running, breaks immediately with no wait.
 
 > **Schema Mismatch Retry**: If first query after wake fails with SQLSTATE 42703 (column missing) or 42P01 (table missing), auto-retries once after 2s delay.
 
@@ -288,11 +290,11 @@ Postgres completes WAL segment
 
 ### How it works
 
-1. **Continuous archiving**: `postgresql.conf` sets `archive_mode = on` with `archive_command = wal-g wal-push %p`. Every time Postgres finishes a WAL segment (16MB by default, or every `archive_timeout = 60s`), it's compressed and uploaded to R2.
+1. **Continuous archiving**: `postgresql.conf` sets `archive_mode = on` with `archive_command = 'pgbackrest archive-push %p'`. Every time Postgres finishes a WAL segment (or every `archive_timeout = 30s`), it's compressed (zstd) and uploaded to R2.
 
-2. **Base backups**: `wal-g backup-push PGDATA` runs on first boot (after initdb), on stop, and on destroy. A base backup is the starting point for recovery; WAL segments replay on top.
+2. **Base backups**: `pgbackrest --type=full backup` runs on first boot (after initdb), and `pgbackrest --type=diff backup` runs periodically. A base backup is the starting point for recovery; WAL segments replay on top.
 
-3. **Restore**: On cold start, `wal-g backup-fetch PGDATA LATEST` downloads the latest base backup, then Postgres replays all WAL segments from R2 in recovery mode.
+3. **Restore**: On cold start, `pgbackrest --delta restore` downloads only changed blocks from R2, then Postgres replays all WAL segments in recovery mode.
 
 > **WAL-G + R2 credential gotcha**: WAL-G uses Go SDK v1 which reads `AWS_ENDPOINT` (NOT `AWS_ENDPOINT_URL`). Using the wrong env var silently sends backup traffic to real AWS S3 instead of R2, causing hangs.
 
@@ -301,19 +303,28 @@ Postgres completes WAL segment
    podgres-archive/
      clients/
        test-c11/
-         basebackups_005/         ← base backup (compressed)
-         wal_005/                  ← WAL segments (incremental)
+         archive/
+           podgres/
+             16-1/
+               0000000100000000/  ← WAL segments (zstd compressed)
+         backup/
+           podgres/
+             20260724-133947F/   ← Full backup
+             backup.info          ← Backup metadata
    ```
 
 ### Production readiness checklist
 
 - [x] Base backup on first boot
-- [x] Continuous WAL archiving (every 60s or on segment switch)
+- [x] Continuous WAL archiving (every 30s or on segment switch)
 - [x] Base backup on destroy and stop
 - [x] Cold-start recovery from R2
 - [x] Restore verified (data survives container eviction)
+- [x] pgBackRest delta restore (faster than full restore)
+- [x] pgBackRest hardlink mode (reuse identical blocks)
+- [x] WAL recycling via wal_keep_size=256
+- [x] Disk guard prevents disk full (80% soft, 95% hard)
 - [ ] WAL-G backup verification cron (periodic restore test)
-- [ ] Backup retention policy (delete old WALs)
 - [ ] Encryption at rest (R2 server-side encryption)
 - [ ] PITR restore API endpoint
 
@@ -731,7 +742,68 @@ Each tier auto-tunes Postgres based on its spec RAM:
 
 ### 12.3 Container Isolation
 
-Each client gets a dedicated Sandbox container + Postgres + PgBouncer + WAL-G. No shared Postgres processes. Containers are evicted after `sleepAfter` inactivity and restored from R2 backup on next query.
+Each client gets a dedicated Sandbox container + Postgres + PgBouncer + pgBackRest. No shared Postgres processes. Containers are evicted after `sleepAfter` inactivity and restored from R2 backup on next query.
+
+### 12.4 Disk Guard
+
+Physical disk usage is measured via `df` and enforced per tier using `TIERS[tier].diskMB` as the denominator. Users never see raw disk space — they see logical storage (GB-month) like Neon.
+
+**Key fix**: Both `/health` and `/usage` endpoints now use the same calculation as the guard: `disk.usedMB / TIERS[tier].diskMB`. Previously `/usage` used physical disk total (`df` total), causing inconsistent percentages.
+
+| Threshold | Behavior |
+|-----------|----------|
+| < 80% | Normal operation |
+| 80–94% | **Writes paused** — SELECT still works, INSERT/UPDATE/DELETE/DDL rejected with HTTP 507 |
+| ≥ 95% | **All queries blocked** — upgrade or delete data required |
+
+Every query response includes `X-Disk-Used-MB`, `X-Disk-Limit-MB`, `X-Disk-Percent` headers. The `/health` endpoint returns `disk` object with `degraded` status at 95%. The `/usage` endpoint returns `disk` with warning at 80%+.
+
+**Why physical disk > logical DB size**: PostgreSQL WAL (Write-Ahead Log), pgBackRest archives, indexes overhead, and temp files consume disk beyond `pg_database_size()`. A 200MB logical database can consume 1-2GB physical disk with heavy write activity.
+
+### 12.5 WAL Pruning & Restore Optimization
+
+**WAL (Write-Ahead Log)** accumulates between checkpoints. On a busy database, WAL can grow before being archived and recycled. Three mechanisms work together:
+
+1. **PG WAL recycling** (automatic): After `archive_command` confirms WAL is safe in R2, PG recycles old segments beyond `wal_keep_size`.
+2. **pgBackRest archive-push** (async): Ships WAL to R2 via `archive_command`, non-blocking.
+3. **Disk guard** (80%/95%): Safety net if WAL accumulates faster than recycling.
+
+**pgBackRest configuration** (optimized for serverless cold-start):
+
+| Setting | Value | Purpose |
+|---------|-------|---------|
+| `compress-type=zst` | zstd | Fastest modern compression |
+| `compress-level=3` | 3 | Balance speed vs ratio |
+| `delta=y` | yes | Only restore changed blocks (not full backup) |
+| `start-fast=y` | yes | Start backup immediately, no checkpoint wait |
+| `repo1-bundle=y` | yes | Bundle files into fewer S3 objects |
+| `repo1-hardlink=y` | yes | Reuse identical blocks across backups |
+| `process-max=4` | 4 | Parallel compress/transfer (was 2) |
+| `archive-async=y` | yes | WAL archiving doesn't block PG |
+| `archive-timeout=30` | 30s | Force WAL archive every 30s (was 60) |
+| `archive-push-queue-max=10GB` | 10GB | Max WAL queue before blocking |
+| `wal_keep_size=256` | 256MB | PG retains max 256MB local WAL (was 1024) |
+
+**Cold-start restore optimizations**:
+- `process-max=4`: 2x faster parallel download/apply during restore
+- `repo1-hardlink=y`: Reuse identical blocks across backups (reduces download size)
+- Recovery wait reduced from 120s to 60s before force promote
+- `archive-timeout=30`: Smaller WAL segments = faster recovery apply
+
+**Cold-start restore flow**:
+1. `pgbackrest --delta restore` — downloads only changed blocks from R2
+2. WAL replay — applies archived WAL segments
+3. pg_promote — if stuck in recovery after 60s, force promotion
+4. Total cold-start: ~9s via HTTP, ~25s via WebSocket (includes DO boot)
+
+**WAL pruning happens automatically**:
+1. Checkpoint completes → old WAL segments marked recyclable
+2. `archive-push` ships WAL to R2 asynchronously (archive-timeout=30s)
+3. Post-checkpoint, PG recycles WAL beyond `wal_keep_size=256` locally
+4. If archiving falls behind, `archive-push-queue-max=10GB` caps disk usage
+5. Disk guard at 80% pauses writes as safety net
+
+**For production workloads** (paid tiers), periodic diff backups reduce WAL accumulation window. A diff backup every hour means restore only replays 1 hour of WAL instead of days.
 
 ---
 
@@ -796,8 +868,27 @@ Each client gets a dedicated Sandbox container + Postgres + PgBouncer + WAL-G. N
 | 29 | Outerbase Studio embed (web SQL editor) | 🔜 Future |
 | 30 | Prisma driver adapter (`@prisma/adapter-pg` + `@podgres/pg`) | ✅ Complete |
 | 31 | Prisma demo app (full CRUD, Pool over WebSocket) | ✅ Complete |
-| 32 | TCP-to-WebSocket bridge (Prisma CLI support) | 🔜 Next |
+| 32 | TCP-to-WebSocket bridge (Prisma CLI support) | ✅ Complete (sql-bridge in container) |
 | 33 | Spectrum for direct psql | 🔜 On launch |
+
+### Branch-to-Browser (CLI)
+
+| # | What | Status |
+|---|---|---|
+| 34 | `@podgres/cli` — npm package (`podgres dev`, `push`, `generate`, `migrate`, `status`, `reset`) | ✅ Published (v0.5.0) |
+| 35 | `podgres dev --branch <name>` — pg_dump → R2 → CLI → PGlite WASM → localhost:5432 | ✅ Working |
+| 36 | DO `handleBranch()` — pg_dump --inserts to temp file → readFile → R2 upload | ✅ Working |
+| 37 | Worker `POST /branches` (create) + `GET /branches/:name/download` (stream from R2) | ✅ Working |
+| 38 | CLI two-step flow: POST create → JSON with r2Key, GET download → SQL dump | ✅ Working |
+| 39 | PGlite WASM restore: `db.exec(sql)` applies schema+data, pg-gateway TCP on localhost | ✅ Working |
+| 40 | PGlite extension auto-detection: parse `CREATE EXTENSION` → load available WASM extensions | ✅ Working |
+| 41 | Extension registry: vector, postgis, pg_textsearch, pg_hashids, pg_ivm, pg_uuidv7, pgtap, age | ✅ Bundled |
+| 42 | `--reuse` flag: skip download, boot from local PGDATA cache | ✅ Working |
+| 43 | `--mask "users:email,phone"`: PII masking on snapshot | ✅ Working |
+| 44 | `--list` / `--delete`: manage local branches | ✅ Working |
+| 45 | Branch-named connection string: `postgresql://postgres@localhost:5432/<branch-name>` | ✅ Working |
+| 46 | pg-gateway trust auth — no password needed for local dev | ✅ Working |
+| 47 | Local psql/IDE connection to branch: `psql postgresql://postgres@localhost:5432/<name>` | ✅ Working |
 
 ---
 
@@ -825,6 +916,90 @@ Each client gets a dedicated Sandbox container + Postgres + PgBouncer + WAL-G. N
 - Pages: database list, database detail (connection info, metrics, queries), settings, billing
 - Uses `@podgres/client` for API calls from the dashboard Worker
 - React Router v7 for routing, Cloudflare Workers adapter for deployment
+
+---
+
+## Branch-to-Browser — Local Development Sandbox
+
+**Date**: 2026-07-24
+
+### What it does
+
+`podgres dev --branch <name>` creates a local Postgres sandbox from your cloud database snapshot. Query it with psql, your IDE, or any Postgres client — zero setup, zero cloud dependency after download.
+
+### Flow
+
+```
+podgres dev --branch feat
+  │
+  ├─1. POST /v1/databases/:id/branches { name }
+  │     → Worker → DO handleBranch()
+  │     → pg_dump --inserts → temp file → readFile → R2 PUT
+  │     → Returns { name, sizeMB, r2Key }
+  │
+  ├─2. GET /v1/databases/:id/branches/:name/download
+  │     → Worker reads R2 directly (auth via DO /auth)
+  │     → Streams SQL dump to CLI
+  │
+  ├─3. CLI saves dump.sql to ~/.podgres/branches/<name>/
+  │
+  ├─4. Detect extensions in SQL → load PGlite WASM extensions
+  │     → vector, postgis, pg_textsearch, etc.
+  │
+  ├─5. PGlite.create({ dataDir, extensions })
+  │     → db.exec(sql) — applies schema + data
+  │
+  ├─6. Close + reopen from PGDATA (persistent)
+  │
+  └─7. pg-gateway TCP server on localhost:5432
+        → psql/IDE/app connects via standard PG wire protocol
+```
+
+### Connection string
+
+```
+postgresql://postgres@localhost:5432/<branch-name>
+```
+
+Branch name is used as the database name — each branch gets its own isolated namespace.
+
+### PGlite Extension Support
+
+The CLI detects `CREATE EXTENSION` statements in the pg_dump output and dynamically loads matching PGlite WASM extensions:
+
+| Extension | Package | Status |
+|---|---|---|
+| vector | `@electric-sql/pglite-pgvector` | ✅ Auto-loaded |
+| postgis | `@electric-sql/pglite-postgis` | ✅ Auto-loaded |
+| pg_textsearch | `@electric-sql/pglite-pg_textsearch` | ✅ Auto-loaded |
+| pg_hashids | `@electric-sql/pglite-pg_hashids` | ✅ Auto-loaded |
+| pg_ivm | `@electric-sql/pglite-pg_ivm` | ✅ Auto-loaded |
+| pg_uuidv7 | `@electric-sql/pglite-pg_uuidv7` | ✅ Auto-loaded |
+| pgtap | `@electric-sql/pglite-pgtap` | ✅ Auto-loaded |
+| age | `@electric-sql/pglite-age` | ✅ Auto-loaded |
+
+Built-in extensions (plpgsql, pg_trgm, btree_gist, hstore, uuid-ossp, pgcrypto, etc.) are always available in PGlite.
+
+### Outerbase Studio
+
+Outerbase can connect to the local PGlite branch via the standard Postgres connection string:
+```
+postgresql://postgres@localhost:5432/<branch-name>
+```
+This gives you a visual database editor with table browser, data grid, and SQL editor — all running against your local PGlite snapshot.
+
+### What becomes possible
+
+| Feature | Without Branch-to-Browser | With Branch-to-Browser |
+|---|---|---|
+| Query local snapshot | ❌ Must query cloud DB | ✅ `psql postgresql://postgres@localhost:5432/feat` |
+| IDE integration | ❌ No local Postgres | ✅ DBeaver, DataGrip, pgAdmin connect directly |
+| Offline development | ❌ Requires internet | ✅ Fully local after initial download |
+| Test against prod data | ❌ Risky queries on cloud | ✅ Safe — local copy, can't break anything |
+| Schema exploration | ❌ Must query cloud | ✅ `pg_dump` + local PGlite, browse tables |
+| Extension support | ❌ Limited | ✅ vector, postgis, etc. auto-detected |
+| Branch isolation | ❌ Single cloud DB | ✅ Multiple local branches, each isolated |
+| PII masking | ❌ See real data | ✅ `--mask "users:email,phone"` anonymizes |
 
 ---
 

@@ -4,10 +4,52 @@ import { createDb, databases, desc, eq, ne } from '../../db';
 import type { Env } from '../types';
 import { getSandboxNamespace, getSandboxStub } from '../helpers';
 
+/**
+ * Database Management API Routes
+ *
+ * ARCHITECTURE: These routes serve as the control plane for Podgres databases.
+ * They handle provisioning, lifecycle management, query routing, and metrics.
+ *
+ * ROUTE HIERARCHY:
+ * - POST /databases          → Provision new database (creates DO)
+ * - GET  /databases          → List all databases (from D1)
+ * - GET  /databases/:id      → Get database status (from DO)
+ * - POST /databases/:id/query → Execute SQL (routed to DO → sql-bridge → PG)
+ * - POST /databases/:id/stop  → Evict container with final backup
+ * - DELETE /databases/:id     → Destroy database + cleanup R2
+ * - GET  /databases/:id/metrics → Query metrics (from Analytics Engine)
+ * - GET  /databases/:id/usage   → Usage summary with disk info
+ * - POST /branches            → Create branch snapshot (pg_dump → R2)
+ * - GET  /branches/:name/download → Stream branch SQL from R2
+ *
+ * AUTHENTICATION: All routes require Authorization: Bearer pod_v1_* header.
+ * The API key is validated against D1 api_keys table via sha256 hash.
+ *
+ * DISK GUARD: Query responses include X-Disk-Used-MB, X-Disk-Limit-MB,
+ * X-Disk-Percent headers for client-side monitoring.
+ */
 const app = new Hono<{ Bindings: Env }>();
 
 const VALID_REGIONS = ['weur', 'enam', 'apac', 'oc', 'afr', 'me', 'sam'];
 
+/**
+ * Provision a new database.
+ *
+ * PROVISIONING FLOW:
+ * 1. Validate request (clientId, region, tier)
+ * 2. Create DO stub for client isolation
+ * 3. Trigger DO.provision() → initdb → create user → create database
+ * 4. Return provisioning status (async — DO continues in background)
+ *
+ * TIER SUPPORT: Each tier maps to a different container class:
+ * - free: PodgresSandboxFree (basic, 1GB RAM, 4GB disk)
+ * - starter: PodgresSandboxStarter (standard-1, 4GB RAM)
+ * - pro: PodgresSandboxPro (standard-2, 6GB RAM)
+ * - business: PodgresSandboxBusiness (standard-3, 8GB RAM)
+ * - enterprise: PodgresSandboxEnterprise (standard-4, 12GB RAM)
+ *
+ * @returns { status: 'provisioning', clientId, region }
+ */
 app.post('/databases', async (c) => {
 	const { clientId, region, tier } = await c.req.json();
 
@@ -88,7 +130,7 @@ app.get('/databases/:clientId/metrics', async (c) => {
 		const clientId = c.req.param('clientId');
 		const period = c.req.query('period') || '1';
 
-		const [aeResp, r2Obj] = await Promise.all([
+		const [aeResp, slowestResp, r2Obj] = await Promise.all([
 			fetch(
 				`https://api.cloudflare.com/client/v4/accounts/${c.env.CF_ACCOUNT_ID}/analytics_engine/sql`,
 				{
@@ -100,16 +142,41 @@ app.get('/databases/:clientId/metrics', async (c) => {
 					body: `SELECT count() AS queries, avg(double1) AS avg_latency_ms, max(double1) AS max_latency_ms, min(double1) AS min_latency_ms, countIf(blob3 = 'error') AS errors, countIf(blob3 = 'read') AS reads, countIf(blob3 = 'write') AS writes, countIf(blob3 = 'multi') AS multi FROM podgres_metrics WHERE blob1 = '${clientId}' AND timestamp > now() - INTERVAL '${period}' HOUR`,
 				},
 			),
+			fetch(
+				`https://api.cloudflare.com/client/v4/accounts/${c.env.CF_ACCOUNT_ID}/analytics_engine/sql`,
+				{
+					method: 'POST',
+					headers: {
+						Authorization: `Bearer ${c.env.CLOUDFLARE_API_TOKEN}`,
+						'Content-Type': 'application/json',
+					},
+					body: `SELECT blob3 AS query_type, blob4 AS fingerprint, double1 AS duration_ms, double2 AS row_count, timestamp FROM podgres_metrics WHERE blob1 = '${clientId}' AND timestamp > now() - INTERVAL '${period}' HOUR LIMIT 250`,
+				},
+			),
 			c.env.ARCHIVE.get(`clients/${clientId}/pg_stat_cache.json`),
 		]);
 
 		const aeBody: any = aeResp.ok ? await aeResp.json() : {};
-		const row = aeBody?.data?.[0] ?? aeBody?.result?.[0] ?? {};
-		let slowestQueries: any[] = [];
+		const aeRows = aeBody?.data ?? aeBody?.result?.data ?? aeBody?.result ?? [];
+		const row = (Array.isArray(aeRows) ? aeRows[0] : aeRows) ?? {};
+
+		const slowestBody: any = slowestResp.ok ? await slowestResp.json() : {};
+		const slowestRows = slowestBody?.data ?? slowestBody?.result?.data ?? slowestBody?.result ?? [];
+		const slowestFromAE = (Array.isArray(slowestRows) ? slowestRows : [])
+			.sort((a: any, b: any) => (b.duration_ms || 0) - (a.duration_ms || 0))
+			.slice(0, 25)
+			.map((r: any) => ({
+			query: r.fingerprint || r.query_type || '(unknown)',
+			type: r.query_type || 'unknown',
+			mean_ms: Math.round((r.duration_ms || 0) * 100) / 100,
+			rows: r.row_count || 0,
+		}));
+
+		let slowestQueries: any[] = slowestFromAE;
 		let cachedAt: number | null = null;
 		if (r2Obj) {
 			const cache: any = await r2Obj.json();
-			slowestQueries = cache.rows ?? [];
+			if (cache.rows?.length > 0) slowestQueries = cache.rows;
 			cachedAt = cache.collectedAt ?? null;
 		}
 
@@ -180,6 +247,70 @@ app.post('/databases/:clientId/query', async (c) => {
 			body: JSON.stringify({ sql, params }),
 		});
 		return response as any;
+	} catch (err: any) {
+		return c.json({ error: err.message }, 404);
+	}
+});
+
+app.post('/databases/:clientId/branches', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const { name, mask } = await c.req.json();
+		if (!name) return c.json({ error: 'name is required' }, 400);
+
+		const db = createDb(c.env.DB);
+		const row = await db.select().from(databases).where(eq(databases.clientId, clientId)).limit(1);
+		if (row.length === 0) return c.json({ error: 'Not found' }, 404);
+		if (row[0].status !== 'active') return c.json({ error: `Database is ${row[0].status}` }, 400);
+
+		const { stub } = await getSandboxStub(c.env, clientId);
+		const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+		const auth = c.req.header('Authorization');
+		if (auth) headers['Authorization'] = auth;
+		const response = await stub.fetch('http://do/branch', {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ name, mask }),
+		});
+		return response as any;
+	} catch (err: any) {
+		return c.json({ error: err.message }, 404);
+	}
+});
+
+app.get('/databases/:clientId/branches/:name/download', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const name = c.req.param('name');
+
+		const db = createDb(c.env.DB);
+		const row = await db.select().from(databases).where(eq(databases.clientId, clientId)).limit(1);
+		if (row.length === 0) return c.json({ error: 'Not found' }, 404);
+		if (row[0].status !== 'active') return c.json({ error: `Database is ${row[0].status}` }, 400);
+
+		// Validate auth via DO (lightweight, no data transfer)
+		const { stub } = await getSandboxStub(c.env, clientId);
+		const auth = c.req.header('Authorization');
+		const authResp = await stub.fetch('http://do/auth', {
+			method: 'GET',
+			headers: auth ? { Authorization: auth } : {},
+		});
+		if (!authResp.ok) {
+			const err = await authResp.json<any>();
+			return c.json(err, authResp.status as any);
+		}
+
+		// Read directly from R2 — no DO data transfer
+		const r2Key = `${clientId}/${name}.tar`;
+		const obj = await c.env.BRANCHES.get(r2Key);
+		if (!obj) return c.json({ error: 'Branch not found' }, 404);
+
+		return new Response(obj.body as any, {
+			headers: {
+				'Content-Type': 'text/plain',
+				'Content-Length': String(obj.size),
+			},
+		});
 	} catch (err: any) {
 		return c.json({ error: err.message }, 404);
 	}

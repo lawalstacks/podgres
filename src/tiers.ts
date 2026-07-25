@@ -1,3 +1,27 @@
+/**
+ * Tier Configuration & Pricing
+ *
+ * PURPOSE: Defines container resources, limits, and pricing for each tier.
+ * Tiers control hardware allocation, feature availability, and billing rates.
+ *
+ * TIER ARCHITECTURE:
+ * Each tier maps to a Cloudflare Container class with dedicated resources.
+ * Containers are isolated (no shared Postgres processes) and evicted after
+ * sleepAfter inactivity, restored from R2 backup on next query.
+ *
+ * DISK GUARD:
+ * diskMB is the authoritative limit for disk usage enforcement.
+ * The guard calculates: disk.usedMB / TIERS[tier].diskMB
+ * At 80%: writes paused (reads allowed)
+ * At 95%: all queries blocked
+ *
+ * CONTAINER CLASSES:
+ * - free: basic (1/4 vCPU, 1GB RAM, 4GB disk)
+ * - starter: standard-1 (1/2 vCPU, 4GB RAM, 8GB disk)
+ * - pro: standard-2 (1 vCPU, 6GB RAM, 12GB disk)
+ * - business: standard-3 (2 vCPU, 8GB RAM, 16GB disk)
+ * - enterprise: standard-4 (4 vCPU, 12GB RAM, 20GB disk)
+ */
 export type Tier = 'free' | 'starter' | 'pro' | 'business' | 'enterprise';
 
 export interface TierConfig {
