@@ -84,3 +84,38 @@ export const usageDaily = sqliteTable('podgres_usage_daily', {
 	egressBytes: integer('egress_bytes').default(0),
 	createdAt: integer('created_at', { mode: 'number' }).default(sql`(unixepoch())`),
 });
+
+/**
+ * Read replica metadata.
+ * Replicas are separate Container DOs that restore from the primary's R2 backup
+ * and consume WAL events from Cloudflare Queue to stay in sync.
+ */
+export const replicas = sqliteTable('podgres_replicas', {
+	id: text('id').primaryKey(),
+	clientId: text('client_id').notNull(),
+	replicaId: text('replica_id').notNull().unique(),
+	region: text('region').notNull(),
+	tier: text('tier').notNull(),
+	status: text('status').notNull().default('provisioning'),
+	mode: text('mode').notNull().default('read_only'),
+	slotName: text('slot_name'),
+	queueName: text('queue_name').notNull(),
+	createdAt: integer('created_at', { mode: 'number' }).default(sql`(unixepoch())`),
+	updatedAt: integer('updated_at', { mode: 'number' }).default(sql`(unixepoch())`),
+	deletedAt: integer('deleted_at', { mode: 'number' }),
+});
+
+/**
+ * Durable replication progress checkpoint for each replica.
+ * Stored in D1 so replicas can resume from the last known LSN after restart/rebuild.
+ */
+export const replicaState = sqliteTable('podgres_replica_state', {
+	id: text('id').primaryKey(),
+	clientId: text('client_id').notNull(),
+	replicaId: text('replica_id').notNull().unique(),
+	appliedLsn: text('applied_lsn').notNull().default('0/0'),
+	receivedLsn: text('received_lsn').notNull().default('0/0'),
+	primaryClientId: text('primary_client_id').notNull(),
+	lastHeartbeat: integer('last_heartbeat', { mode: 'number' }).default(sql`(unixepoch())`),
+	updatedAt: integer('updated_at', { mode: 'number' }).default(sql`(unixepoch())`),
+});

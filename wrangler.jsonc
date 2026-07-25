@@ -131,6 +131,10 @@
 			{
 				"queue": "podgres-pg-stat-refresh",
 				"binding": "PG_STAT_QUEUE"
+			},
+			{
+				"queue": "podgres-wal-events",
+				"binding": "WAL_EVENTS_QUEUE"
 			}
 		],
 		"consumers": [
@@ -138,6 +142,11 @@
 				"queue": "podgres-pg-stat-refresh",
 				"max_batch_size": 10,
 				"max_batch_timeout": 5
+			},
+			{
+				"queue": "podgres-wal-events",
+				"max_batch_size": 100,
+				"max_batch_timeout": 1
 			}
 		]
 	},

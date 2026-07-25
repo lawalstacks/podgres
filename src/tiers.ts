@@ -34,7 +34,7 @@ export interface TierConfig {
 }
 
 export const TIERS: Record<Tier, TierConfig> = {
-	free:     { instanceType: 'basic',        vcpu: 0.25, ramMB: 1024,  diskMB: 4096,  sleepAfter: '5m',  maxConnections: 10 },
+	free:     { instanceType: 'basic',        vcpu: 0.25, ramMB: 1024,  diskMB: 4096,  sleepAfter: '30m', maxConnections: 10 },
 	starter:  { instanceType: 'standard-1',   vcpu: 0.5,  ramMB: 4096,  diskMB: 8192,  sleepAfter: '30m', maxConnections: 25 },
 	pro:      { instanceType: 'standard-2',   vcpu: 1,    ramMB: 6144,  diskMB: 12288, sleepAfter: '2h',  maxConnections: 50 },
 	business: { instanceType: 'standard-3',   vcpu: 2,    ramMB: 8192,  diskMB: 16384, sleepAfter: '24h', maxConnections: 75 },
@@ -83,8 +83,9 @@ export interface TierFeatures {
 	storageGB: number;
 	wsEnabled: boolean;
 	alwaysOn: boolean;
-	readReplicas: boolean;
+	maxReplicas: number;
 	branches: boolean;
+	defaultReplicas: boolean;
 }
 
 export const TIER_FEATURES: Record<Tier, TierFeatures> = {
@@ -96,8 +97,9 @@ export const TIER_FEATURES: Record<Tier, TierFeatures> = {
 		storageGB: 0.5,
 		wsEnabled: true,
 		alwaysOn: false,
-		readReplicas: false,
+		maxReplicas: 0,
 		branches: false,
+		defaultReplicas: false,
 	},
 	starter: {
 		maxApiKeys: 10,
@@ -107,8 +109,9 @@ export const TIER_FEATURES: Record<Tier, TierFeatures> = {
 		storageGB: 2,
 		wsEnabled: true,
 		alwaysOn: false,
-		readReplicas: false,
+		maxReplicas: 1,
 		branches: false,
+		defaultReplicas: false,
 	},
 	pro: {
 		maxApiKeys: 100,
@@ -118,8 +121,9 @@ export const TIER_FEATURES: Record<Tier, TierFeatures> = {
 		storageGB: 5,
 		wsEnabled: true,
 		alwaysOn: false,
-		readReplicas: false,
-		branches: false,
+		maxReplicas: 1,
+		branches: true,
+		defaultReplicas: true,
 	},
 	business: {
 		maxApiKeys: 1000,
@@ -129,8 +133,9 @@ export const TIER_FEATURES: Record<Tier, TierFeatures> = {
 		storageGB: 20,
 		wsEnabled: true,
 		alwaysOn: true,
-		readReplicas: true,
+		maxReplicas: 2,
 		branches: true,
+		defaultReplicas: true,
 	},
 	enterprise: {
 		maxApiKeys: 10000,
@@ -140,8 +145,9 @@ export const TIER_FEATURES: Record<Tier, TierFeatures> = {
 		storageGB: 100,
 		wsEnabled: true,
 		alwaysOn: true,
-		readReplicas: true,
+		maxReplicas: 4,
 		branches: true,
+		defaultReplicas: true,
 	},
 };
 

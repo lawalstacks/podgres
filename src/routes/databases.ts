@@ -1,8 +1,9 @@
 import { Hono } from 'hono';
 import { getSandbox } from '@cloudflare/sandbox';
-import { createDb, databases, desc, eq, ne } from '../../db';
-import type { Env } from '../types';
+import { createDb, databases, desc, eq, ne, and, replicas, replicaState } from '../../db';
+import type { Env, Region } from '../types';
 import { getSandboxNamespace, getSandboxStub } from '../helpers';
+import { TIER_FEATURES } from '../tiers';
 
 /**
  * Database Management API Routes
@@ -376,6 +377,229 @@ app.get('/databases/:clientId/usage', async (c) => {
 		return response as any;
 	} catch (err: any) {
 		return c.json({ error: err.message }, 500);
+	}
+});
+
+app.post('/databases/:clientId/replicas', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const body = await c.req.json() as { region?: Region };
+		const region = body.region || 'weur';
+
+		if (!VALID_REGIONS.includes(region)) {
+			return c.json({ error: `Invalid region. Must be one of: ${VALID_REGIONS.join(', ')}` }, 400);
+		}
+
+		const db = createDb(c.env.DB);
+
+		// Verify primary database exists and tier allows replicas
+		const primaryRows = await db.select().from(databases).where(eq(databases.clientId, clientId)).limit(1);
+		if (primaryRows.length === 0) return c.json({ error: 'Primary database not found' }, 404);
+
+		const primary = primaryRows[0];
+		const tierFeatures = TIER_FEATURES[primary.tier as keyof typeof TIER_FEATURES] || TIER_FEATURES.free;
+		if (tierFeatures.maxReplicas === 0) {
+			return c.json({ error: `Tier ${primary.tier} does not support read replicas. Please upgrade.` }, 403);
+		}
+
+		const activeReplicas = await db.select().from(replicas)
+			.where(and(eq(replicas.clientId, clientId), ne(replicas.status, 'deleted')));
+		if (activeReplicas.length >= tierFeatures.maxReplicas) {
+			return c.json({ error: `Maximum replicas (${tierFeatures.maxReplicas}) reached for tier ${primary.tier}` }, 403);
+		}
+
+		// Generate replica ID and D1 records
+		const replicaId = `rep_${clientId.slice(0, 16)}_${Date.now().toString(36)}`;
+		const id = crypto.randomUUID();
+		await db.insert(replicas).values({
+			id,
+			clientId,
+			replicaId,
+			region,
+			tier: primary.tier,
+			status: 'provisioning',
+			mode: 'read_only',
+			queueName: 'podgres-wal-events',
+		});
+		await db.insert(replicaState).values({
+			id: crypto.randomUUID(),
+			clientId,
+			replicaId,
+			primaryClientId: clientId,
+			appliedLsn: '0/0',
+			receivedLsn: '0/0',
+		});
+
+		// Fetch primary DO state to seed replica with auth credentials
+		const { stub: primaryStub } = await getSandboxStub(c.env, clientId);
+		const [primaryStatusResp, apiKeysResp] = await Promise.all([
+			primaryStub.fetch('http://do/status'),
+			primaryStub.fetch('http://do/api-keys'),
+		]);
+		if (!primaryStatusResp.ok) return c.json({ error: 'Primary database is not ready' }, 400);
+
+		const primaryStatus: any = await primaryStatusResp.json();
+		if (!primaryStatus.dbPassword) {
+			return c.json({ error: 'Primary credentials unavailable' }, 500);
+		}
+		const apiKeysList: any = apiKeysResp.ok ? await apiKeysResp.json() : [];
+		const apiKeys: Record<string, { keyId: string; keyHash: string; name: string; createdAt: number }> = {};
+		for (const k of Array.isArray(apiKeysList) ? apiKeysList : []) {
+			if (k.keyId && k.keyHash) {
+				apiKeys[k.keyId] = { keyId: k.keyId, keyHash: k.keyHash, name: k.name || 'default', createdAt: k.createdAt || Date.now() };
+			}
+		}
+
+		// Build replica DO stub (same tier as primary, separate ID)
+		const ns = getSandboxNamespace(c.env, primary.tier || 'free');
+		const replicaStub = ns.get(ns.idFromName(replicaId)) as any;
+
+		const provisionResp = await replicaStub.fetch('http://do/provision', {
+			method: 'POST',
+			body: JSON.stringify({
+				clientId: replicaId,
+				region,
+				tier: primary.tier,
+				mode: 'replica',
+				primaryClientId: clientId,
+				apiKeys,
+				dbPassword: primaryStatus.dbPassword,
+			}),
+		});
+
+		await db.update(replicas)
+			.set({ status: provisionResp.ok ? 'active' : 'failed', updatedAt: Math.floor(Date.now() / 1000) })
+			.where(eq(replicas.replicaId, replicaId));
+
+		const result = await provisionResp.json();
+		return c.json({
+			replicaId,
+			clientId,
+			region,
+			tier: primary.tier,
+			status: result.status === 'provisioning' ? 'provisioning' : (provisionResp.ok ? 'active' : 'failed'),
+			primaryClientId: clientId,
+		}, provisionResp.ok ? 202 : 500);
+	} catch (err: any) {
+		return c.json({ error: err.message }, 500);
+	}
+});
+
+app.get('/databases/:clientId/replicas', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const db = createDb(c.env.DB);
+		const rows = await db.select({
+			replicaId: replicas.replicaId,
+			region: replicas.region,
+			tier: replicas.tier,
+			status: replicas.status,
+			mode: replicas.mode,
+			createdAt: replicas.createdAt,
+		}).from(replicas)
+			.where(and(eq(replicas.clientId, clientId), ne(replicas.status, 'deleted')))
+			.orderBy(desc(replicas.createdAt));
+		return c.json(rows);
+	} catch (err: any) {
+		return c.json({ error: err.message }, 500);
+	}
+});
+
+app.get('/databases/:clientId/replicas/:replicaId/status', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const replicaId = c.req.param('replicaId');
+
+		const db = createDb(c.env.DB);
+		const row = await db.select().from(replicas)
+			.where(and(eq(replicas.clientId, clientId), eq(replicas.replicaId, replicaId)))
+			.limit(1);
+		if (row.length === 0) return c.json({ error: 'Replica not found' }, 404);
+
+		const replica = row[0];
+		if (replica.status === 'deleted') return c.json({ error: 'Replica has been deleted' }, 410);
+
+		// Fetch live DO status
+		const ns = getSandboxNamespace(c.env, replica.tier || 'free');
+		const replicaStub = ns.get(ns.idFromName(replicaId)) as any;
+		const doResp = await replicaStub.fetch('http://do/status');
+		const doStatus: any = await doResp.json();
+
+		const stateRow = await db.select().from(replicaState).where(eq(replicaState.replicaId, replicaId)).limit(1);
+
+		return c.json({
+			replicaId,
+			clientId,
+			region: replica.region,
+			tier: replica.tier,
+			status: doStatus.status || replica.status,
+			mode: replica.mode,
+			primaryClientId: stateRow[0]?.primaryClientId,
+			appliedLsn: stateRow[0]?.appliedLsn,
+			receivedLsn: stateRow[0]?.receivedLsn,
+			lastHeartbeat: stateRow[0]?.lastHeartbeat,
+			connectionString: doStatus.connectionString || null,
+			do: doStatus,
+		});
+	} catch (err: any) {
+		return c.json({ error: err.message }, 404);
+	}
+});
+
+app.delete('/databases/:clientId/replicas/:replicaId', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const replicaId = c.req.param('replicaId');
+
+		const db = createDb(c.env.DB);
+		const row = await db.select().from(replicas)
+			.where(and(eq(replicas.clientId, clientId), eq(replicas.replicaId, replicaId)))
+			.limit(1);
+		if (row.length === 0) return c.json({ error: 'Replica not found' }, 404);
+
+		const replica = row[0];
+		const ns = getSandboxNamespace(c.env, replica.tier || 'free');
+		const replicaStub = ns.get(ns.idFromName(replicaId)) as any;
+		await replicaStub.fetch('http://do/destroy', { method: 'POST' }).catch(() => {});
+
+		await db.update(replicas)
+			.set({ status: 'deleted' })
+			.where(eq(replicas.replicaId, replicaId));
+		await db.delete(replicaState).where(eq(replicaState.replicaId, replicaId));
+
+		return c.json({ status: 'deleted', replicaId });
+	} catch (err: any) {
+		return c.json({ error: err.message }, 500);
+	}
+});
+
+app.post('/databases/:clientId/replicas/:replicaId/query', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const replicaId = c.req.param('replicaId');
+		const { sql, params } = await c.req.json();
+		if (!sql) return c.json({ error: 'sql is required' }, 400);
+
+		const db = createDb(c.env.DB);
+		const row = await db.select().from(replicas)
+			.where(and(eq(replicas.clientId, clientId), eq(replicas.replicaId, replicaId)))
+			.limit(1);
+		if (row.length === 0) return c.json({ error: 'Replica not found' }, 404);
+		if (row[0].status === 'deleted') return c.json({ error: 'Replica has been deleted' }, 410);
+
+		const ns = getSandboxNamespace(c.env, row[0].tier || 'free');
+		const replicaStub = ns.get(ns.idFromName(replicaId)) as any;
+		const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+		const auth = c.req.header('Authorization');
+		if (auth) headers['Authorization'] = auth;
+		const response = await replicaStub.fetch('http://do/query', {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ sql, params }),
+		});
+		return response as any;
+	} catch (err: any) {
+		return c.json({ error: err.message }, 404);
 	}
 });
 
