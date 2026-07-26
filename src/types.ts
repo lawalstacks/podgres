@@ -23,6 +23,7 @@ export interface Env {
 	R2_SECRET_ACCESS_KEY: string;
 	PG_STAT_QUEUE: Queue;
 	WAL_EVENTS_QUEUE: Queue;
+	ADMIN_TOKEN?: string;
 }
 
 export type Region = 'weur' | 'enam' | 'apac' | 'oc' | 'afr' | 'me' | 'sam';

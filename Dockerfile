@@ -1,13 +1,22 @@
-FROM golang:1.23 AS builder
+FROM golang:1.23 AS sql-bridge-builder
 WORKDIR /build
 COPY sql-bridge/ .
 RUN CGO_ENABLED=0 go build -o sql-bridge -ldflags="-s -w" .
+
+FROM golang:1.23 AS wal-agent-builder
+WORKDIR /build
+COPY wal-agent/go.mod wal-agent/go.sum ./
+RUN go mod download
+COPY wal-agent/ .
+RUN CGO_ENABLED=0 go build -o wal-agent -ldflags="-s -w" ./cmd/wal-agent
 
 FROM docker.io/cloudflare/sandbox:0.12.1-python
 
 USER root
 
-COPY --from=builder /build/sql-bridge /usr/local/bin/sql-bridge
+COPY --from=sql-bridge-builder /build/sql-bridge /usr/local/bin/sql-bridge
+COPY --from=wal-agent-builder /build/wal-agent /usr/local/bin/wal-agent
+RUN chmod +x /usr/local/bin/sql-bridge /usr/local/bin/wal-agent
 
 # Install PostgreSQL 16 from official apt repo
 RUN apt-get update && apt-get install -y curl gnupg lsb-release login \

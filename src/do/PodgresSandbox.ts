@@ -284,6 +284,29 @@ export class PodgresSandboxBase extends Sandbox {
 			return Response.json({ ok: true });
 		}
 
+		if (url.pathname === '/admin/wal-debug' && request.method === 'POST') {
+			const auth = request.headers.get('Authorization') || '';
+			const env = this.env as Env;
+			if (!env.ADMIN_TOKEN || auth !== `Bearer ${env.ADMIN_TOKEN}`) {
+				return new Response('Unauthorized', { status: 401 });
+			}
+			const body = (await request.json().catch(() => ({}))) as { cmd?: string };
+			try {
+				const ls = await this.exec('ls -l /usr/local/bin/wal-agent 2>&1 || echo "MISSING"');
+				const logTail = await this.exec('tail -n 100 /tmp/wal-agent.log 2>&1 || echo "NO_LOG"');
+				const ps = await this.exec('ps aux 2>&1 || echo "ps failed"');
+				const slots = await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -tAc 'SELECT slot_name, plugin, active FROM pg_replication_slots;'" 2>&1`);
+				return Response.json({
+					walAgentBinary: ls.stdout,
+					walAgentLog: logTail.stdout,
+					processes: ps.stdout,
+					slots: slots.stdout,
+				});
+			} catch (err: any) {
+				return Response.json({ error: err.message }, { status: 500 });
+			}
+		}
+
 		if (url.pathname === '/health') {
 			const info = await this.doState.storage.get<any>('provision_result');
 			const provisionConfig = await this.doState.storage.get<any>('provision_config');
@@ -342,6 +365,58 @@ export class PodgresSandboxBase extends Sandbox {
 		await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -f /tmp/init.sql"`);
 		await this.writeFile('/etc/pgbouncer/userlist.txt', `"${user}" "${password}"`);
 		return { user, password };
+	}
+
+	private async configurePgHba(): Promise<void> {
+		const hba = '/var/lib/postgresql/data/pg_hba.conf';
+		const rule = 'host replication podgres 127.0.0.1/32 scram-sha-256';
+		await this.exec(`grep -qxF "${rule}" ${hba} || echo "${rule}" >> ${hba}`);
+		console.log('[PodgresSandbox] configured pg_hba.conf for replication');
+	}
+
+	private async createPublication(): Promise<void> {
+		try {
+			await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -c 'CREATE EXTENSION IF NOT EXISTS test_decoding; CREATE PUBLICATION podgres_replica_pub FOR ALL TABLES;'"`);
+			console.log('[PodgresSandbox] test_decoding extension + publication podgres_replica_pub ready');
+		} catch (err: any) {
+			if (err.message?.includes('already exists')) {
+				console.log('[PodgresSandbox] test_decoding + publication already exists');
+			} else {
+				console.error(`[PodgresSandbox] failed to create publication: ${err.message}`);
+			}
+		}
+	}
+
+	private async startWALAgent(clientId: string, workerUrl: string, apiKey: string, dbPassword: string): Promise<void> {
+		// Idempotent: skip if already running
+		const existing = await this.doState.storage.get<string>('wal_agent_proc_id');
+		if (existing) {
+			const processes = await this.listProcesses();
+			if (processes.some((p) => p.id === existing)) return;
+		}
+
+		await this.exec('mkdir -p /etc/podgres');
+		const envFile = `/etc/podgres/wal-agent-${clientId}.env`;
+		const envContent = [
+			`PODGRES_CLIENT_ID=${clientId}`,
+			`PODGRES_WORKER_URL=${workerUrl}`,
+			`PODGRES_WORKER_TOKEN=${apiKey}`,
+			`PGHOST=127.0.0.1`,
+			`PGPORT=${PG_PORT}`,
+			`PGUSER=podgres`,
+			`PGPASSWORD=${dbPassword}`,
+			`PGDATABASE=podgres`,
+			`WAL_PUBLICATION=podgres_replica_pub`,
+		].join('\n');
+		// Sanitize clientId for PG replication slot name (hyphens are invalid identifiers)
+		const safeSlotId = clientId.replace(/-/g, '_');
+		const envContentWithSlot = envContent + `\nPODGRES_REPLICA_ID=${safeSlotId}`;
+		await this.writeFile(envFile, envContentWithSlot);
+
+		const cmd = `/bin/sh -c 'set -a; . ${envFile}; exec /usr/local/bin/wal-agent >> /tmp/wal-agent.log 2>&1'`;
+		const proc = await this.startProcess(cmd, { autoCleanup: true });
+		await this.doState.storage.put('wal_agent_proc_id', proc.id);
+		console.log(`[PodgresSandbox] wal-agent started for ${clientId} (proc=${proc.id})`);
 	}
 
 	private generateRandomPassword(): string {
@@ -461,11 +536,13 @@ export class PodgresSandboxBase extends Sandbox {
 				await this.exec(`pgbackrest --stanza=podgres --delta restore`);
 				await this.writeFile(`${PGDATA}/postgresql.conf`, generatePostgresConf(clientId, this.tuneConfig, { readOnly: isReplica }));
 				await this.exec(`chown -R postgres:postgres ${PGDATA}`);
+				await this.configurePgHba();
 				await this.exec(`touch ${PGDATA}/recovery.signal`);
 			} else {
 				await this.exec(`su - postgres -c "initdb -D ${PGDATA}"`);
 				await this.writeFile(`${PGDATA}/postgresql.conf`, generatePostgresConf(clientId, this.tuneConfig, { readOnly: isReplica }));
 				await this.exec(`chown postgres:postgres ${PGDATA}/postgresql.conf`);
+				await this.configurePgHba();
 			}
 
 			const pgStart = await this.exec(`su - postgres -c "pg_ctl -D ${PGDATA} -l /tmp/pg.log -o '-p ${PG_PORT} -k /tmp' start"`);
@@ -489,6 +566,7 @@ export class PodgresSandboxBase extends Sandbox {
 
 			if (!hasBackup) {
 				await this.createQueryUser(dbPassword);
+				await this.createPublication();
 				await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -c 'CREATE SCHEMA IF NOT EXISTS pg_stat_statements_schema; CREATE EXTENSION IF NOT EXISTS pg_stat_statements SCHEMA pg_stat_statements_schema;'"`);
 
 				// Create stanza (must be done before first backup)
@@ -520,20 +598,30 @@ export class PodgresSandboxBase extends Sandbox {
 				}
 			}
 
-			await this.exec('id -u pgbouncer &>/dev/null || useradd -r -s /bin/false pgbouncer');
-			await this.exec('rm -f /tmp/.s.PGSQL.5432 /tmp/.s.PGSQL.5432.lock');
-			const bd = await this.exec('pgbouncer -d /etc/pgbouncer/pgbouncer.ini 2>/tmp/bouncer.log');
-			if (bd.exitCode !== 0) {
-				const bLog = await this.exec('cat /tmp/bouncer.log');
-				throw new Error(`pgbouncer failed (exit=${bd.exitCode}): ${bLog.stdout || bd.stderr}`);
-			}
-			for (let i = 0; i < 10; i++) {
-				const ready = await this.exec('test -f /tmp/pgbouncer.pid && echo ready || echo waiting');
-				if (ready.stdout.trim() === 'ready') break;
-				await new Promise((r) => setTimeout(r, 1000));
-			}
+		await this.exec('id -u pgbouncer &>/dev/null || useradd -r -s /bin/false pgbouncer');
+		await this.exec('rm -f /tmp/.s.PGSQL.5432 /tmp/.s.PGSQL.5432.lock');
+		const bd = await this.exec('pgbouncer -d /etc/pgbouncer/pgbouncer.ini 2>/tmp/bouncer.log');
+		if (bd.exitCode !== 0) {
+			const bLog = await this.exec('cat /tmp/bouncer.log');
+			throw new Error(`pgbouncer failed (exit=${bd.exitCode}): ${bLog.stdout || bd.stderr}`);
+		}
+		for (let i = 0; i < 10; i++) {
+			const ready = await this.exec('test -f /tmp/pgbouncer.pid && echo ready || echo waiting');
+			if (ready.stdout.trim() === 'ready') break;
+			await new Promise((r) => setTimeout(r, 1000));
+		}
 
-			const user = 'podgres';
+		// Start WAL agent sidecar on primaries to stream logical changes to the Worker.
+		if (!isReplica) {
+			const workerUrl = (env as any).WORKER_URL || 'podgres.lawalqozim.workers.dev';
+			this.doState.waitUntil(
+				this.startWALAgent(clientId, `https://${workerUrl}`, initialKey, dbPassword).catch((e) =>
+					console.error(`[PodgresSandbox] wal-agent start failed: ${e.message}`),
+				),
+			);
+		}
+
+		const user = 'podgres';
 			let storedKeys: Record<string, ApiKeyEntry>;
 			if (isReplica && provisionConfig.apiKeys) {
 				// Replica receives primary key hashes so primary-routed reads can authenticate later.
