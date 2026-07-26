@@ -125,6 +125,7 @@
 		"SANDBOX_INSTANCE_TIMEOUT_MS": "180000",
 		"SANDBOX_PORT_TIMEOUT_MS": "180000",
 		"SANDBOX_TRANSPORT": "rpc",
+		"ADMIN_TOKEN": "podgres-admin-debug-2026",
 	},
 	"queues": {
 		"producers": [
