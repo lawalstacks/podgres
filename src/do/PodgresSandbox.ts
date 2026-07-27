@@ -4,6 +4,8 @@ import type { Env, Region, Tier } from '../types';
 import { TIERS } from '../types';
 import { classifyQuery, writeQueryMetric } from '../metrics';
 import { recordUsageDirect, getUsageSummary, recordComputeSession, canRunQuery, recordStorageUsage } from '../billing';
+import { createDb, eq, databases } from '../../db';
+import { getSandboxNamespace } from '../helpers';
 
 const WS_BRIDGE_PORT = 5434;
 
@@ -178,6 +180,17 @@ export class PodgresSandboxBase extends Sandbox {
 		const url = new URL(request.url);
 
 		try {
+			// Ensure WAL agent is running on primaries (survives DO cold starts)
+			if (!url.pathname.startsWith('/status') && !url.pathname.startsWith('/provision') && !url.pathname.startsWith('/stop') && !url.pathname.startsWith('/destroy') && !url.pathname.startsWith('/admin') && !url.pathname.startsWith('/health')) {
+				const config = await this.doState.storage.get<any>('provision_config');
+				const result = await this.doState.storage.get<any>('provision_result');
+				if (config && config.mode !== 'replica' && config.clientId && result?.apiKey && result?.dbPassword) {
+					this.doState.waitUntil(
+						this.startWALAgent(config.clientId, `https://${(this.env as any).WORKER_URL || 'podgres.lawalqozim.workers.dev'}`, result.apiKey, result.dbPassword).catch(() => { }),
+					);
+				}
+			}
+
 			if (url.pathname === '/provision' && request.method === 'POST') {
 				const body = (await request.json()) as {
 					clientId: string;
@@ -272,87 +285,112 @@ export class PodgresSandboxBase extends Sandbox {
 				return await this.handlePrepareWS(request);
 			}
 
-		if (url.pathname === '/branch' && request.method === 'POST') {
-			const authErr = await this.validateRequestKey(request);
-			if (authErr) return authErr;
-			return await this.handleBranch(request);
-		}
-
-		if (url.pathname === '/auth' && request.method === 'GET') {
-			const authErr = await this.validateRequestKey(request);
-			if (authErr) return authErr;
-			return Response.json({ ok: true });
-		}
-
-		if (url.pathname === '/admin/wal-debug' && request.method === 'POST') {
-			const auth = request.headers.get('Authorization') || '';
-			const env = this.env as Env;
-			if (!env.ADMIN_TOKEN || auth !== `Bearer ${env.ADMIN_TOKEN}`) {
-				return new Response('Unauthorized', { status: 401 });
+			if (url.pathname === '/branch' && request.method === 'POST') {
+				const authErr = await this.validateRequestKey(request);
+				if (authErr) return authErr;
+				return await this.handleBranch(request);
 			}
-			const body = (await request.json().catch(() => ({}))) as { cmd?: string };
-			try {
-				const ls = await this.exec('ls -l /usr/local/bin/wal-agent 2>&1 || echo "MISSING"');
-				const logTail = await this.exec('tail -n 100 /tmp/wal-agent.log 2>&1 || echo "NO_LOG"');
-				const ps = await this.exec('ps aux 2>&1 || echo "ps failed"');
-				const slots = await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -tAc 'SELECT slot_name, plugin, active FROM pg_replication_slots;'" 2>&1`);
-				return Response.json({
-					walAgentBinary: ls.stdout,
-					walAgentLog: logTail.stdout,
-					processes: ps.stdout,
-					slots: slots.stdout,
-				});
-			} catch (err: any) {
-				return Response.json({ error: err.message }, { status: 500 });
+
+			if (url.pathname === '/auth' && request.method === 'GET') {
+				const authErr = await this.validateRequestKey(request);
+				if (authErr) return authErr;
+				return Response.json({ ok: true });
 			}
-		}
 
-		if (url.pathname === '/health') {
-			const info = await this.doState.storage.get<any>('provision_result');
-			const provisionConfig = await this.doState.storage.get<any>('provision_config');
-			const isReplica = provisionConfig?.mode === 'replica';
-			if (!info) return Response.json({ status: 'starting' });
+			if (url.pathname === '/internal/schema' && request.method === 'POST') {
+				return await this.handleInternalSchema(request);
+			}
 
-			// Verify PG is actually read-write (not stuck in recovery)
-			let pgStatus = 'healthy';
-			let reason: string | undefined;
-			try {
-				const inRecovery = await this.exec(`su - postgres -c "pg_isready -h 127.0.0.1 -p ${PG_PORT} -q && echo ready || echo waiting"`);
-				if (inRecovery.stdout.trim() !== 'ready') {
-					pgStatus = 'degraded';
-					reason = 'pg_not_ready';
-				} else {
-					const rwCheck = await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -tAc 'SELECT pg_is_in_recovery()' 2>/dev/null"`);
-					if (!isReplica && rwCheck.stdout.trim() === 't') {
-						pgStatus = 'degraded';
-						reason = 'in_recovery';
-					}
+			if (url.pathname === '/wal-ddl' && request.method === 'POST') {
+				return await this.handleWalDdl(request);
+			}
+
+			if (url.pathname === '/admin/wal-debug' && request.method === 'POST') {
+				const auth = request.headers.get('Authorization') || '';
+				const env = this.env as Env;
+				if (!env.ADMIN_TOKEN || auth !== `Bearer ${env.ADMIN_TOKEN}`) {
+					return new Response('Unauthorized', { status: 401 });
 				}
-			} catch {}
-
-			const disk = await this.measureDiskUsage();
-			const tierConfig = TIERS[this.tier as Tier] || TIERS.free;
-			const diskPercent = tierConfig.diskMB > 0 ? Math.round((disk.usedMB / tierConfig.diskMB) * 100) : 0;
-
-			if (diskPercent >= 95) {
-				pgStatus = 'degraded';
-				reason = reason || 'disk_critical';
+				const body = (await request.json().catch(() => ({}))) as { cmd?: string };
+				try {
+					const ls = await this.exec('ls -l /usr/local/bin/wal-agent 2>&1 || echo "MISSING"');
+					const logTail = await this.exec('tail -n 100 /tmp/wal-agent.log 2>&1 || echo "NO_LOG"');
+					const ps = await this.exec('ps aux 2>&1 || echo "ps failed"');
+					const slots = await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -tAc 'SELECT slot_name, plugin, active FROM pg_replication_slots;'" 2>&1`);
+					return Response.json({
+						walAgentBinary: ls.stdout,
+						walAgentLog: logTail.stdout,
+						processes: ps.stdout,
+						slots: slots.stdout,
+					});
+				} catch (err: any) {
+					return Response.json({ error: err.message }, { status: 500 });
+				}
 			}
 
-			return Response.json({
-				status: pgStatus,
-				reason,
-				clientId: info.clientId,
-				mode: provisionConfig?.mode || 'primary',
-				disk: {
-					usedMB: disk.usedMB,
-					limitMB: tierConfig.diskMB,
-					percent: diskPercent,
-				},
-			});
-		}
+			if (url.pathname === '/admin/kill-wal' && request.method === 'POST') {
+				const auth = request.headers.get('Authorization') || '';
+				const env = this.env as Env;
+				if (!env.ADMIN_TOKEN || auth !== `Bearer ${env.ADMIN_TOKEN}`) {
+					return new Response('Unauthorized', { status: 401 });
+				}
+				const killResult = await this.exec('pkill -x wal-agent 2>&1; echo done');
+				await this.doState.storage.delete('wal_agent_proc_id');
+				await new Promise(r => setTimeout(r, 2000));
+				const check = await this.exec('pgrep -x wal-agent 2>/dev/null && echo STILL_RUNNING || echo ALL_DEAD');
+				return Response.json({ kill: killResult.stdout, check: check.stdout });
+			}
 
-		return await super.fetch(request);
+			if (url.pathname === '/wal-replay' && request.method === 'POST') {
+				return await this.handleWalReplay(request);
+			}
+
+			if (url.pathname === '/health') {
+				const info = await this.doState.storage.get<any>('provision_result');
+				const provisionConfig = await this.doState.storage.get<any>('provision_config');
+				const isReplica = provisionConfig?.mode === 'replica';
+				if (!info) return Response.json({ status: 'starting' });
+
+				// Verify PG is actually read-write (not stuck in recovery)
+				let pgStatus = 'healthy';
+				let reason: string | undefined;
+				try {
+					const inRecovery = await this.exec(`su - postgres -c "pg_isready -h 127.0.0.1 -p ${PG_PORT} -q && echo ready || echo waiting"`);
+					if (inRecovery.stdout.trim() !== 'ready') {
+						pgStatus = 'degraded';
+						reason = 'pg_not_ready';
+					} else {
+						const rwCheck = await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -tAc 'SELECT pg_is_in_recovery()' 2>/dev/null"`);
+						if (!isReplica && rwCheck.stdout.trim() === 't') {
+							pgStatus = 'degraded';
+							reason = 'in_recovery';
+						}
+					}
+				} catch { }
+
+				const disk = await this.measureDiskUsage();
+				const tierConfig = TIERS[this.tier as Tier] || TIERS.free;
+				const diskPercent = tierConfig.diskMB > 0 ? Math.round((disk.usedMB / tierConfig.diskMB) * 100) : 0;
+
+				if (diskPercent >= 95) {
+					pgStatus = 'degraded';
+					reason = reason || 'disk_critical';
+				}
+
+				return Response.json({
+					status: pgStatus,
+					reason,
+					clientId: info.clientId,
+					mode: provisionConfig?.mode || 'primary',
+					disk: {
+						usedMB: disk.usedMB,
+						limitMB: tierConfig.diskMB,
+						percent: diskPercent,
+					},
+				});
+			}
+
+			return await super.fetch(request);
 		} catch (err: any) {
 			return Response.json({ error: err.message }, { status: 500 });
 		}
@@ -376,8 +414,8 @@ export class PodgresSandboxBase extends Sandbox {
 
 	private async createPublication(): Promise<void> {
 		try {
-			await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -c 'CREATE EXTENSION IF NOT EXISTS test_decoding; CREATE PUBLICATION podgres_replica_pub FOR ALL TABLES;'"`);
-			console.log('[PodgresSandbox] test_decoding extension + publication podgres_replica_pub ready');
+			await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -c 'CREATE PUBLICATION podgres_replica_pub FOR ALL TABLES;'"`);
+			console.log('[PodgresSandbox] publication podgres_replica_pub ready (pgoutput)');
 		} catch (err: any) {
 			if (err.message?.includes('already exists')) {
 				console.log('[PodgresSandbox] test_decoding + publication already exists');
@@ -388,11 +426,13 @@ export class PodgresSandboxBase extends Sandbox {
 	}
 
 	private async startWALAgent(clientId: string, workerUrl: string, apiKey: string, dbPassword: string): Promise<void> {
-		// Idempotent: skip if already running
+		// Idempotent: skip if already tracked and running
 		const existing = await this.doState.storage.get<string>('wal_agent_proc_id');
 		if (existing) {
 			const processes = await this.listProcesses();
 			if (processes.some((p) => p.id === existing)) return;
+			// Process is dead, clear stale tracking
+			await this.doState.storage.delete('wal_agent_proc_id');
 		}
 
 		await this.exec('mkdir -p /etc/podgres');
@@ -534,7 +574,7 @@ export class PodgresSandboxBase extends Sandbox {
 				// pgBackRest delta restore (only downloads changed files)
 				await this.exec(`su - postgres -c "mkdir -p ${PGDATA}"`);
 				await this.exec(`pgbackrest --stanza=podgres --delta restore`);
-				await this.writeFile(`${PGDATA}/postgresql.conf`, generatePostgresConf(clientId, this.tuneConfig, { readOnly: isReplica }));
+				await this.writeFile(`${PGDATA}/postgresql.conf`, generatePostgresConf(clientId, this.tuneConfig, { readOnly: false }));
 				await this.exec(`chown -R postgres:postgres ${PGDATA}`);
 				await this.configurePgHba();
 				await this.exec(`touch ${PGDATA}/recovery.signal`);
@@ -598,30 +638,30 @@ export class PodgresSandboxBase extends Sandbox {
 				}
 			}
 
-		await this.exec('id -u pgbouncer &>/dev/null || useradd -r -s /bin/false pgbouncer');
-		await this.exec('rm -f /tmp/.s.PGSQL.5432 /tmp/.s.PGSQL.5432.lock');
-		const bd = await this.exec('pgbouncer -d /etc/pgbouncer/pgbouncer.ini 2>/tmp/bouncer.log');
-		if (bd.exitCode !== 0) {
-			const bLog = await this.exec('cat /tmp/bouncer.log');
-			throw new Error(`pgbouncer failed (exit=${bd.exitCode}): ${bLog.stdout || bd.stderr}`);
-		}
-		for (let i = 0; i < 10; i++) {
-			const ready = await this.exec('test -f /tmp/pgbouncer.pid && echo ready || echo waiting');
-			if (ready.stdout.trim() === 'ready') break;
-			await new Promise((r) => setTimeout(r, 1000));
-		}
+			await this.exec('id -u pgbouncer &>/dev/null || useradd -r -s /bin/false pgbouncer');
+			await this.exec('rm -f /tmp/.s.PGSQL.5432 /tmp/.s.PGSQL.5432.lock');
+			const bd = await this.exec('pgbouncer -d /etc/pgbouncer/pgbouncer.ini 2>/tmp/bouncer.log');
+			if (bd.exitCode !== 0) {
+				const bLog = await this.exec('cat /tmp/bouncer.log');
+				throw new Error(`pgbouncer failed (exit=${bd.exitCode}): ${bLog.stdout || bd.stderr}`);
+			}
+			for (let i = 0; i < 10; i++) {
+				const ready = await this.exec('test -f /tmp/pgbouncer.pid && echo ready || echo waiting');
+				if (ready.stdout.trim() === 'ready') break;
+				await new Promise((r) => setTimeout(r, 1000));
+			}
 
-		// Start WAL agent sidecar on primaries to stream logical changes to the Worker.
-		if (!isReplica) {
-			const workerUrl = (env as any).WORKER_URL || 'podgres.lawalqozim.workers.dev';
-			this.doState.waitUntil(
-				this.startWALAgent(clientId, `https://${workerUrl}`, initialKey, dbPassword).catch((e) =>
-					console.error(`[PodgresSandbox] wal-agent start failed: ${e.message}`),
-				),
-			);
-		}
+			// Start WAL agent sidecar on primaries to stream logical changes to the Worker.
+			if (!isReplica) {
+				const workerUrl = (env as any).WORKER_URL || 'podgres.lawalqozim.workers.dev';
+				this.doState.waitUntil(
+					this.startWALAgent(clientId, `https://${workerUrl}`, initialKey, dbPassword).catch((e) =>
+						console.error(`[PodgresSandbox] wal-agent start failed: ${e.message}`),
+					),
+				);
+			}
 
-		const user = 'podgres';
+			const user = 'podgres';
 			let storedKeys: Record<string, ApiKeyEntry>;
 			if (isReplica && provisionConfig.apiKeys) {
 				// Replica receives primary key hashes so primary-routed reads can authenticate later.
@@ -789,7 +829,7 @@ exec /usr/local/bin/wal-g "$@"
 			const tuneCfg = storedTuneConfig || calcConfig(1, 4096, this.tier);
 
 			await this.restoreFromBackup(clientId);
-			await this.writeFile(`${PGDATA}/postgresql.conf`, generatePostgresConf(clientId, tuneCfg, { readOnly: isReplica }));
+			await this.writeFile(`${PGDATA}/postgresql.conf`, generatePostgresConf(clientId, tuneCfg, { readOnly: false }));
 			await this.exec(`chown -R postgres:postgres ${PGDATA}`);
 			await this.exec(`touch ${PGDATA}/recovery.signal`);
 
@@ -1050,14 +1090,30 @@ exec /usr/local/bin/wal-g "$@"
 				recordUsageDirect((this.env as Env).DB, billingClientId, this.tier, durationMs, queryType, rowCount)
 			);
 
-		// Track storage on write queries (every write may change data size)
-		if (queryType === 'write' || queryType === 'multi') {
-			this.measureAndRecordStorage(billingClientId, db);
-		}
+			// Track storage on write queries (every write may change data size)
+			if (queryType === 'write' || queryType === 'multi') {
+				this.measureAndRecordStorage(billingClientId, db);
+			}
 
-		this.doState.waitUntil(
-			(this.env as Env).PG_STAT_QUEUE.send({ clientId, db, tier: this.tier })
-		);
+			// DDL replication: if this is a primary and the query is DDL, push to WAL queue for replicas
+			if (!isReplica && /^\s*(CREATE|ALTER|DROP|TRUNCATE)\b/i.test(sql.trim())) {
+				try {
+					const env = this.env as Env;
+					await env.WAL_EVENTS_QUEUE.send({
+						clientId,
+						type: 'ddl',
+						payload: { sql },
+						timestamp: Date.now(),
+					});
+					console.log(`[ddl-replicate] queued DDL for ${clientId}: ${sql.substring(0, 100)}`);
+				} catch (err: any) {
+					console.error(`[ddl-replicate] queue send failed: ${err.message}`);
+				}
+			}
+
+			this.doState.waitUntil(
+				(this.env as Env).PG_STAT_QUEUE.send({ clientId, db, tier: this.tier })
+			);
 
 			return Response.json(parsed, {
 				headers: diskInfo ? {
@@ -1074,6 +1130,195 @@ exec /usr/local/bin/wal-g "$@"
 			);
 			return Response.json({ error: err.message }, { status: 500 });
 		}
+	}
+
+	private async handleWalReplay(request: Request): Promise<Response> {
+		const result = await this.doState.storage.get<any>('provision_result');
+		if (!result) return Response.json({ error: 'Not provisioned' }, { status: 400 });
+
+		const provisionConfig = await this.doState.storage.get<any>('provision_config');
+		if (provisionConfig?.mode !== 'replica') {
+			return Response.json({ error: 'WAL replay only accepted on replicas' }, { status: 403 });
+		}
+
+		const { commitLsn, events } = await request.json() as {
+			commitLsn: string;
+			events: Array<{
+				schema: string;
+				table: string;
+				op: string;
+				oldKey?: Array<{ name: string; type: string; value: any }>;
+				newRow?: Array<{ name: string; type: string; value: any }>;
+			}>;
+		};
+
+		if (!commitLsn || !events?.length) {
+			return Response.json({ error: 'commitLsn and events required' }, { status: 400 });
+		}
+
+		const clientId = result.clientId as string;
+		const db = result.user || 'podgres';
+
+		const replay = async (evts: typeof events): Promise<{ applied: number; missingTables: string[] }> => {
+			let applied = 0;
+			const missing = new Set<string>();
+			for (const event of evts) {
+				try {
+					const sql = this.buildReplaySQL(event);
+					if (!sql) continue;
+					const queryFile = JSON.stringify({ sql, params: [] });
+					await this.writeFile('/tmp/wal_replay.json', queryFile);
+					const res = await this.exec(`/usr/local/bin/sql-bridge -file /tmp/wal_replay.json -db ${db} -timeout 30`);
+					if (res.exitCode === 0) {
+						applied++;
+					} else {
+						const stderr = res.stderr || '';
+						console.error(`[wal-replay] exec failed: ${stderr} sql=${sql}`);
+						if (stderr.includes('does not exist') && stderr.includes('SQLSTATE 42P01')) {
+							missing.add(`${event.schema}.${event.table}`);
+						}
+					}
+				} catch (err: any) {
+					console.error(`[wal-replay] event error: ${err.message}`);
+				}
+			}
+			return { applied, missingTables: [...missing] };
+		};
+
+		let result2 = await replay(events);
+
+		if (result2.missingTables.length > 0) {
+			console.log(`[wal-replay] missing tables: ${result2.missingTables.join(', ')} — auto-creating from primary`);
+			const primaryClientId = provisionConfig?.primaryClientId;
+			if (primaryClientId) {
+				const env = this.env as Env;
+				const dbInst = createDb(env.DB);
+				const primaryRow = await dbInst.select().from(databases).where(eq(databases.clientId, primaryClientId)).limit(1);
+				if (primaryRow.length > 0) {
+					const primaryNs = getSandboxNamespace(env, primaryRow[0].tier || 'free');
+					const primaryStub = primaryNs.get(primaryNs.idFromName(primaryClientId)) as any;
+					for (const missingTable of result2.missingTables) {
+						const [schema, table] = missingTable.split('.');
+						try {
+							const schemaResp = await primaryStub.fetch('http://do/internal/schema', {
+								method: 'POST',
+								headers: { 'Content-Type': 'application/json' },
+								body: JSON.stringify({ table, schema }),
+							});
+							if (schemaResp.ok) {
+								const { ddl } = await schemaResp.json() as { ddl: string };
+								console.log(`[wal-replay] creating ${missingTable}: ${ddl}`);
+								const queryFile = JSON.stringify({ sql: ddl, params: [] });
+								await this.writeFile('/tmp/wal_replay.json', queryFile);
+								const ddlRes = await this.exec(`/usr/local/bin/sql-bridge -file /tmp/wal_replay.json -db ${db} -timeout 15`);
+								if (ddlRes.exitCode !== 0) {
+									console.error(`[wal-replay] DDL exec failed for ${missingTable}: ${ddlRes.stderr}`);
+								} else {
+									const riSql = JSON.stringify({ sql: `ALTER TABLE ${missingTable} REPLICA IDENTITY FULL`, params: [] });
+									await this.writeFile('/tmp/wal_replay.json', riSql);
+									await this.exec(`/usr/local/bin/sql-bridge -file /tmp/wal_replay.json -db ${db} -timeout 10`);
+								}
+							} else {
+								const body = await schemaResp.text();
+								console.error(`[wal-replay] schema fetch failed for ${missingTable}: ${schemaResp.status} ${body}`);
+							}
+						} catch (err: any) {
+							console.error(`[wal-replay] auto-create error for ${missingTable}: ${err.message}`);
+						}
+					}
+					result2 = await replay(events);
+				}
+			}
+		}
+
+		return Response.json({ ok: true, applied: result2.applied, total: events.length, commitLsn, missingTables: result2.missingTables });
+	}
+
+	private buildReplaySQL(event: { schema: string; table: string; op: string; oldKey?: any[]; newRow?: any[] }): string | null {
+		const table = `${event.schema}.${event.table}`;
+		const esc = (v: any) => v === null ? 'NULL' : typeof v === 'number' ? String(v) : `'${String(v).replace(/'/g, "''")}'`;
+		const whereClause = (cols: any[]) => cols.map(c => c.value === null ? `"${c.name}" IS NULL` : `"${c.name}" = ${esc(c.value)}`).join(' AND ');
+
+		switch (event.op) {
+			case 'INSERT': {
+				if (!event.newRow?.length) return null;
+				const cols = event.newRow.map(c => `"${c.name}"`).join(', ');
+				const vals = event.newRow.map(c => esc(c.value)).join(', ');
+				return `INSERT INTO ${table} (${cols}) VALUES (${vals}) ON CONFLICT DO NOTHING;`;
+			}
+			case 'UPDATE': {
+				if (!event.newRow?.length || !event.oldKey?.length) return null;
+				const setClauses = event.newRow.map(c => `"${c.name}" = ${esc(c.value)}`).join(', ');
+				return `UPDATE ${table} SET ${setClauses} WHERE ${whereClause(event.oldKey)};`;
+			}
+			case 'DELETE': {
+				if (!event.oldKey?.length) return null;
+				return `DELETE FROM ${table} WHERE ${whereClause(event.oldKey)};`;
+			}
+			default:
+				return null;
+		}
+	}
+
+	private async handleInternalSchema(request: Request): Promise<Response> {
+		const { table, schema } = await request.json() as { table: string; schema?: string };
+		const db = 'podgres';
+		const schemaname = schema || 'public';
+
+		const ddlSql = `SELECT 'CREATE TABLE ' || quote_ident(c.table_schema) || '.' || quote_ident(c.table_name) || ' (' ||
+			string_agg(
+				quote_ident(c.column_name) || ' ' || c.data_type ||
+				CASE WHEN c.character_maximum_length IS NOT NULL THEN '(' || c.character_maximum_length || ')' ELSE '' END ||
+				CASE WHEN c.is_nullable = 'NO' THEN ' NOT NULL' ELSE '' END,
+				', ' ORDER BY c.ordinal_position
+			) || ');' AS ddl
+			FROM information_schema.columns c
+			WHERE c.table_schema = '${schemaname}' AND c.table_name = '${table}'
+			GROUP BY c.table_schema, c.table_name;`;
+
+		console.log(`[internal-schema] fetching DDL for ${schemaname}.${table}`);
+		await this.writeFile('/tmp/internal_schema.sql', ddlSql);
+		const res = await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U ${db} -d ${db} -tA -f /tmp/internal_schema.sql"`);
+		console.log(`[internal-schema] psql exit=${res.exitCode} stdout=${JSON.stringify(res.stdout?.substring(0, 1000))} stderr=${JSON.stringify(res.stderr?.substring(0, 500))}`);
+		if (res.exitCode !== 0) {
+			return Response.json({ error: res.stderr || 'schema query failed' }, { status: 500 });
+		}
+		const ddl = res.stdout?.trim();
+		if (!ddl || ddl === '(0 rows)') {
+			return Response.json({ error: `table ${schemaname}.${table} not found` }, { status: 404 });
+		}
+		return Response.json({ ddl });
+	}
+
+	private async handleWalDdl(request: Request): Promise<Response> {
+		const { sql, ddl } = await request.json() as { sql?: string; ddl?: string };
+		const ddlSql = sql || ddl;
+		if (!ddlSql) return Response.json({ error: 'sql required' }, { status: 400 });
+		const db = 'podgres';
+		const queryFile = JSON.stringify({ sql: ddlSql, params: [] });
+		await this.writeFile('/tmp/wal_ddl.json', queryFile);
+		const res = await this.exec(`/usr/local/bin/sql-bridge -file /tmp/wal_ddl.json -db ${db} -timeout 15`);
+		if (res.exitCode !== 0) {
+			const err = res.stderr || '';
+			if (/^\s*CREATE\s+TABLE\b/i.test(ddlSql) && err.includes('already exists')) {
+				return Response.json({ ok: true, note: 'table already exists' });
+			}
+			if (/^\s*DROP\s+TABLE\b/i.test(ddlSql) && err.includes('does not exist')) {
+				return Response.json({ ok: true, note: 'table already dropped' });
+			}
+			console.error(`[wal-ddl] exec failed: ${err} sql=${ddlSql}`);
+			return Response.json({ error: err }, { status: 500 });
+		}
+		if (/^\s*CREATE\s+TABLE\b/i.test(ddlSql)) {
+			const match = ddlSql.match(/CREATE\s+TABLE\s+(?:(\w+)\.)?(\w+)/i);
+			if (match) {
+				const tableName = match[2];
+				const riFile = JSON.stringify({ sql: `ALTER TABLE ${tableName} REPLICA IDENTITY FULL`, params: [] });
+				await this.writeFile('/tmp/wal_ddl.json', riFile);
+				await this.exec(`/usr/local/bin/sql-bridge -file /tmp/wal_ddl.json -db ${db} -timeout 10`);
+			}
+		}
+		return Response.json({ ok: true });
 	}
 
 	private async handleMetrics(): Promise<Response> {
@@ -1126,7 +1371,7 @@ exec /usr/local/bin/wal-g "$@"
 			if (!isNaN(usedMB) && !isNaN(totalMB) && totalMB > 0) {
 				return { usedMB, totalMB, percent: Math.round((usedMB / totalMB) * 100) };
 			}
-		} catch {}
+		} catch { }
 		return { usedMB: 0, totalMB: 0, percent: 0 };
 	}
 
@@ -1273,7 +1518,7 @@ exec /usr/local/bin/wal-g "$@"
 			httpMetadata: { contentType: 'text/plain' },
 		});
 
-		await this.exec(`rm -f '${tmpPath}'`).catch(() => {});
+		await this.exec(`rm -f '${tmpPath}'`).catch(() => { });
 
 		return Response.json({
 			name,

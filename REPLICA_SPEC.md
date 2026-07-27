@@ -752,3 +752,11 @@ Both read replicas and CDC consume from the same logical replication infrastruct
 |---|---|
 | 2026-07-25 | Initial spec |
 | 2026-07-25 | Production bulletproofing: Queue durability, LSN protocol, state machine, failover, monitoring, rebuild |
+
+---
+
+## 24. References
+
+1. **[PostgreSQL 54.5 — Logical Streaming Replication Protocol](https://www.postgresql.org/docs/current/protocol-logical-replication.html)** — message flow, START_REPLICATION parameters (proto_version, streaming, two_phase), Begin/Commit/StreamStart/StreamStop/StreamCommit/StreamAbort lifecycle.
+2. **[PostgreSQL 54.9 — Logical Replication Message Formats](https://www.postgresql.org/docs/current/protocol-logicalrep-message-formats.html)** — exact byte layout of every pgoutput message: Insert, Update, Delete, Relation, Type, Origin, Truncate, Begin, Commit, StreamStart (`'S'`), StreamStop (`'E'`), StreamCommit (`'c'`), StreamAbort (`'A'`), StreamPrepare, etc.
+3. **[pglogrepl Go library](https://github.com/jackc/pglogrepl)** — Go client for the logical replication protocol. Handles Begin/Commit/Relation/Insert/Update/Delete but does **not** handle streaming messages (StreamStart, StreamStop, StreamCommit, StreamAbort). These must be intercepted before `pglogrepl.Parse()` in our decoder.
