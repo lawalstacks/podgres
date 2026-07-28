@@ -546,6 +546,26 @@ app.get('/databases/:clientId/replicas/:replicaId/status', async (c) => {
 	}
 });
 
+app.get('/databases/:clientId/replicas/:replicaId/debug/replicator', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const replicaId = c.req.param('replicaId');
+
+		const db = createDb(c.env.DB);
+		const row = await db.select().from(replicas)
+			.where(and(eq(replicas.clientId, clientId), eq(replicas.replicaId, replicaId)))
+			.limit(1);
+		if (row.length === 0) return c.json({ error: 'Replica not found' }, 404);
+
+		const ns = getSandboxNamespace(c.env, row[0].tier || 'free');
+		const replicaStub = ns.get(ns.idFromName(replicaId)) as any;
+		const response = await replicaStub.fetch('http://do/debug/replicator');
+		return response as any;
+	} catch (err: any) {
+		return c.json({ error: err.message }, 404);
+	}
+});
+
 app.delete('/databases/:clientId/replicas/:replicaId', async (c) => {
 	try {
 		const clientId = c.req.param('clientId');

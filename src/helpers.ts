@@ -1,6 +1,6 @@
 import type { DurableObjectNamespace } from '@cloudflare/workers-types';
 import type { Env } from './types';
-import { createDb, eq, databases } from '../db';
+import { createDb, eq, databases, replicas } from '../db';
 
 const NAMESPACE_MAP: Record<string, keyof Env> = {
 	free: 'PODGRES_SANDBOX_FREE',
@@ -18,9 +18,16 @@ export function getSandboxNamespace(env: Env, tier: string): DurableObjectNamesp
 
 export async function getSandboxStub(env: Env, clientId: string): Promise<{ stub: DurableObjectNamespace['get'] extends (id: any) => infer R ? R : never; tier: string }> {
 	const db = createDb(env.DB);
-	const row = await db.select().from(databases).where(eq(databases.clientId, clientId)).limit(1);
-	if (row.length === 0) throw new Error('Database not found');
-	const tier = row[0].tier || 'free';
+	let row = await db.select().from(databases).where(eq(databases.clientId, clientId)).limit(1);
+	let tier = row[0]?.tier || 'free';
+
+	// Replica IDs are in the replicas table, not databases
+	if (row.length === 0) {
+		const repRow = await db.select().from(replicas).where(eq(replicas.replicaId, clientId)).limit(1);
+		if (repRow.length === 0) throw new Error('Database not found');
+		tier = repRow[0].tier || 'free';
+	}
+
 	const ns = getSandboxNamespace(env, tier);
 	const stub = ns.get(ns.idFromName(clientId)) as any;
 	return { stub, tier };
