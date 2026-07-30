@@ -497,6 +497,19 @@ app.post('/databases/:clientId/replicas', async (c) => {
 			.set({ status: provisionResp.ok ? 'active' : 'failed', updatedAt: Math.floor(Date.now() / 1000) })
 			.where(eq(replicas.replicaId, replicaId));
 
+		// Push cache entry to primary DO (D1 bypass for WAL routing hot path)
+		if (provisionResp.ok) {
+			primaryStub.fetch('http://do/replica-cache/add', {
+				method: 'POST',
+				body: JSON.stringify({
+					replicaId,
+					queueId: queue.queueId,
+					queueName: queue.queueName,
+					tier: primary.tier,
+				}),
+			}).catch(() => console.error(`[replica-cache] add failed for ${replicaId}`));
+		}
+
 		const result = await provisionResp.json();
 		return c.json({
 			replicaId,
@@ -653,6 +666,14 @@ app.delete('/databases/:clientId/replicas/:replicaId', async (c) => {
 		if (replica.queueId) {
 			await deleteReplicaQueue(c.env, replica.queueId).catch(() => {});
 		}
+
+		// Remove cache entry from primary DO (D1 bypass)
+		getSandboxStub(c.env, clientId).then(({ stub }) =>
+			stub.fetch('http://do/replica-cache/remove', {
+				method: 'POST',
+				body: JSON.stringify({ replicaId }),
+			})
+		).catch(() => console.error(`[replica-cache] remove failed for ${replicaId}`));
 
 		await db.update(replicas)
 			.set({ status: 'deleted' })

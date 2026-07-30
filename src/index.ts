@@ -64,12 +64,12 @@ export {
  * with {"commitLsn":"..."}. The publisher uses the ACK to advance the
  * replication slot's restart_lsn.
  *
- * ROUTING (per-replica queue path):
- *   - Queries D1 for active replicas on every message
- *   - Replicas with queueId/queueName != 'podgres-wal-events' get
- *     direct per-replica delivery via sendQueueMessage()
- *   - Replicas without a per-replica queue fall back to the shared
- *     WAL_EVENTS_QUEUE for shared queue handler processing
+ * ROUTING (primary DO replica cache):
+ *   - Resolves the primary DO stub once per connection
+ *   - Calls the DO's /replica-cache endpoint per message (in-memory, zero I/O)
+ *   - Replicas with queueId get direct per-replica delivery via sendQueueMessage()
+ *   - Replicas without a per-replica queue fall back to the shared queue
+ *   - Falls back to D1 query if DO cache is unavailable (cold start / error)
  *
  * @returns 101 WebSocket upgrade on success, 404/401/426 on failure
  */
@@ -97,6 +97,9 @@ async function handleWALIngest(request: Request, env: Env): Promise<Response> {
 	server.accept();
 	console.log(`[wal-ingest] websocket accepted for ${clientId}`);
 
+	// Resolve primary DO stub once — used for replica cache lookups on each message
+	const stubPromise = getSandboxStub(env, clientId).then(r => r.stub).catch(() => null);
+
 	server.addEventListener('message', async (event) => {
 		try {
 			const data = typeof event.data === 'string' ? event.data : '';
@@ -109,11 +112,33 @@ async function handleWALIngest(request: Request, env: Env): Promise<Response> {
 				timestamp?: number;
 			};
 
-			const db = createDb(env.DB);
 			const msgClientId = parsed.clientId || clientId;
 
-			const activeReplicas = await db.select().from(replicas)
-				.where(and(eq(replicas.clientId, msgClientId), eq(replicas.status, 'active')));
+			// Fetch replica topology from primary DO in-memory cache
+			let activeReplicas: Array<{ replicaId: string; queueId: string | null; queueName: string | null; tier: string }> = [];
+			const stub = await stubPromise;
+			if (stub) {
+				try {
+					const resp = await stub.fetch('http://do/replica-cache', { method: 'GET' });
+					if (resp.ok) activeReplicas = await resp.json();
+				} catch (e: any) {
+					console.error(`[wal-ingest] DO cache error for ${msgClientId}: ${e.message}`);
+				}
+			}
+
+			// Fall back to D1 if DO cache returned empty
+			if (activeReplicas.length === 0) {
+				console.log(`[wal-ingest] DO cache empty for ${msgClientId}, falling back to D1`);
+				const db = createDb(env.DB);
+				const rows = await db.select({
+					replicaId: replicas.replicaId,
+					queueId: replicas.queueId,
+					queueName: replicas.queueName,
+					tier: replicas.tier,
+				}).from(replicas)
+					.where(and(eq(replicas.clientId, msgClientId), eq(replicas.status, 'active')));
+				activeReplicas = rows as any[];
+			}
 
 			if (activeReplicas.length === 0) {
 				console.log(`[wal-ingest] no active replicas for ${msgClientId}, sending to shared queue`);

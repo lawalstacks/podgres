@@ -190,6 +190,27 @@ export class PodgresSandboxBase extends Sandbox {
 	constructor(state: DurableObjectState, env: Env) {
 		super(state as any, env);
 		this.doState = state;
+		this.hydrateReplicaCache();
+	}
+
+	private async hydrateReplicaCache(): Promise<void> {
+		try {
+			const stored = await this.doState.storage.get<Array<[string, { queueId: string | null; queueName: string | null; tier: string }]>>('replica_cache');
+			if (stored && stored.length > 0) {
+				this.replicaCache = new Map(stored);
+				console.log(`[replica-cache] hydrated ${stored.length} entries from DO storage`);
+			}
+		} catch (err: any) {
+			console.error(`[replica-cache] hydration failed: ${err.message}`);
+		}
+	}
+
+	private async persistReplicaCache(): Promise<void> {
+		try {
+			await this.doState.storage.put('replica_cache', [...this.replicaCache.entries()]);
+		} catch (err: any) {
+			console.error(`[replica-cache] persist failed: ${err.message}`);
+		}
 	}
 
 	async fetch(request: Request): Promise<Response> {
@@ -335,6 +356,16 @@ export class PodgresSandboxBase extends Sandbox {
 				const authErr = await this.validateRequestKey(request);
 				if (authErr) return authErr;
 				return Response.json({ ok: true });
+			}
+
+			if (url.pathname === '/replica-cache' && request.method === 'GET') {
+				return this.handleReplicaCacheGet();
+			}
+			if (url.pathname === '/replica-cache/add' && request.method === 'POST') {
+				return this.handleReplicaCacheAdd(request);
+			}
+			if (url.pathname === '/replica-cache/remove' && request.method === 'POST') {
+				return this.handleReplicaCacheRemove(request);
 			}
 
 			if (url.pathname === '/internal/schema' && request.method === 'POST') {
@@ -1253,6 +1284,39 @@ exec /usr/local/bin/wal-g "$@"
 		await this.doState.storage.put('ws_bridge_proc_id', proc.id);
 	}
 
+	private async handleReplicaCacheGet(): Promise<Response> {
+		const entries = [...this.replicaCache.entries()].map(([replicaId, info]) => ({
+			replicaId,
+			...info,
+		}));
+		return Response.json(entries);
+	}
+
+	private async handleReplicaCacheAdd(request: Request): Promise<Response> {
+		const { replicaId, queueId, queueName, tier } = await request.json() as {
+			replicaId: string;
+			queueId: string | null;
+			queueName: string | null;
+			tier: string;
+		};
+		if (!replicaId) return Response.json({ error: 'replicaId required' }, { status: 400 });
+
+		this.replicaCache.set(replicaId, { queueId, queueName, tier });
+		this.doState.waitUntil(this.persistReplicaCache());
+		console.log(`[replica-cache] added ${replicaId} (${tier})`);
+		return Response.json({ ok: true });
+	}
+
+	private async handleReplicaCacheRemove(request: Request): Promise<Response> {
+		const { replicaId } = await request.json() as { replicaId: string };
+		if (!replicaId) return Response.json({ error: 'replicaId required' }, { status: 400 });
+
+		this.replicaCache.delete(replicaId);
+		this.doState.waitUntil(this.persistReplicaCache());
+		console.log(`[replica-cache] removed ${replicaId}`);
+		return Response.json({ ok: true });
+	}
+
 	/**
 	 * Executes a SQL query against the embedded PostgreSQL instance and handles
 	 * DDL/DCL replication to read replicas.
@@ -1349,16 +1413,22 @@ exec /usr/local/bin/wal-g "$@"
 			if (!isReplica && /^\s*(CREATE|ALTER|DROP|TRUNCATE|COMMENT|GRANT|REVOKE)\b/i.test(sql.trim())) {
 				try {
 					const env = this.env as Env;
-					const db = createDb(env.DB);
-					const replicaRows = await db.select().from(replicas)
-						.where(and(eq(replicas.clientId, clientId), eq(replicas.status, 'active')));
+
+					if (this.replicaCache.size === 0) {
+						const db = createDb(env.DB);
+						const rows = await db.select().from(replicas)
+							.where(and(eq(replicas.clientId, clientId), eq(replicas.status, 'active')));
+						for (const r of rows) {
+							this.replicaCache.set(r.replicaId, { queueId: r.queueId, queueName: r.queueName, tier: r.tier });
+						}
+						if (rows.length > 0) this.doState.waitUntil(this.persistReplicaCache());
+					}
 
 					let hasLegacyReplica = false;
-					for (const replica of replicaRows) {
-						if (replica.queueId && replica.queueName && replica.queueName !== 'podgres-wal-events') {
-							await sendQueueMessage(env, replica.queueId, {
-								clientId,
-								replicaId: replica.replicaId,
+					for (const [replicaId, info] of this.replicaCache) {
+						if (info.queueId && info.queueName) {
+							await sendQueueMessage(env, info.queueId, {
+								clientId, replicaId,
 								type: 'ddl',
 								payload: { sql },
 								timestamp: Date.now(),
@@ -1370,13 +1440,12 @@ exec /usr/local/bin/wal-g "$@"
 
 					if (hasLegacyReplica) {
 						await env.WAL_EVENTS_QUEUE.send({
-							clientId,
-							type: 'ddl',
+							clientId, type: 'ddl',
 							payload: { sql },
 							timestamp: Date.now(),
 						});
 					}
-					console.log(`[ddl-replicate] sent DDL for ${clientId}: ${sql.substring(0, 100)} (${replicaRows.length} replicas)`);
+					console.log(`[ddl-replicate] sent DDL for ${clientId}: ${sql.substring(0, 100)} (${this.replicaCache.size} replicas)`);
 				} catch (err: any) {
 					console.error(`[ddl-replicate] failed: ${err.message}`);
 				}
