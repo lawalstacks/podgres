@@ -99,6 +99,7 @@ export const replicas = sqliteTable('podgres_replicas', {
 	status: text('status').notNull().default('provisioning'),
 	mode: text('mode').notNull().default('read_only'),
 	slotName: text('slot_name'),
+	queueId: text('queue_id'),
 	queueName: text('queue_name').notNull(),
 	createdAt: integer('created_at', { mode: 'number' }).default(sql`(unixepoch())`),
 	updatedAt: integer('updated_at', { mode: 'number' }).default(sql`(unixepoch())`),

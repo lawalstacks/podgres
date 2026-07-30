@@ -10,13 +10,21 @@ RUN go mod download
 COPY wal-agent/ .
 RUN CGO_ENABLED=0 go build -o wal-agent -ldflags="-s -w" ./cmd/wal-agent
 
+FROM golang:1.23 AS replicator-builder
+WORKDIR /build
+COPY replicator/go.mod replicator/go.sum ./
+RUN go mod download
+COPY replicator/ .
+RUN CGO_ENABLED=0 go build -o replicator -ldflags="-s -w" ./cmd/replicator
+
 FROM docker.io/cloudflare/sandbox:0.12.1-python
 
 USER root
 
 COPY --from=sql-bridge-builder /build/sql-bridge /usr/local/bin/sql-bridge
 COPY --from=wal-agent-builder /build/wal-agent /usr/local/bin/wal-agent
-RUN chmod +x /usr/local/bin/sql-bridge /usr/local/bin/wal-agent
+COPY --from=replicator-builder /build/replicator /usr/local/bin/replicator
+RUN chmod +x /usr/local/bin/sql-bridge /usr/local/bin/wal-agent /usr/local/bin/replicator
 
 # Install PostgreSQL 16 from official apt repo
 RUN apt-get update && apt-get install -y curl gnupg lsb-release login \

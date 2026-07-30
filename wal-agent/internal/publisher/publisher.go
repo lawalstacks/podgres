@@ -14,6 +14,7 @@ import (
 	"podgres/wal-agent/internal/ws"
 
 	"github.com/jackc/pglogrepl"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgproto3"
 )
@@ -35,7 +36,6 @@ func New(cfg *config.Config) *Publisher {
 
 // Run starts the replication stream and forwards transactions.
 func (p *Publisher) Run(ctx context.Context) error {
-	// Connect to PG replication connection
 	conn, err := pgconn.Connect(ctx, p.cfg.PGConnStr)
 	if err != nil {
 		return fmt.Errorf("connect to postgres: %w", err)
@@ -43,44 +43,50 @@ func (p *Publisher) Run(ctx context.Context) error {
 	defer conn.Close(ctx)
 
 	slotName := p.slotName()
-	// Create slot
-	_, err = pglogrepl.CreateReplicationSlot(ctx, conn, slotName, "test_decoding", pglogrepl.CreateReplicationSlotOptions{Mode: pglogrepl.LogicalReplication, Temporary: false})
+
+	// Clean up stale slot held by a dead backend (e.g. after wal-agent crash + restart)
+	p.cleanupStaleSlot(ctx, p.cfg.PGConnStr, slotName)
+
+	// Create slot with pgoutput plugin
+	_, err = pglogrepl.CreateReplicationSlot(ctx, conn, slotName, "pgoutput", pglogrepl.CreateReplicationSlotOptions{Mode: pglogrepl.LogicalReplication, Temporary: false})
 	if err != nil && !strings.Contains(err.Error(), "already exists") {
 		log.Printf("[wal-agent] create slot warning: %v", err)
 	}
 
-	// Identify system
 	ident, err := pglogrepl.IdentifySystem(ctx, conn)
 	if err != nil {
 		return fmt.Errorf("identify system: %w", err)
 	}
 	log.Printf("[wal-agent] identified system: timeline=%d xlogpos=%s dbname=%s", ident.Timeline, ident.XLogPos, ident.DBName)
 
-	// Start logical replication
-	err = pglogrepl.StartReplication(ctx, conn, slotName, ident.XLogPos, pglogrepl.StartReplicationOptions{Mode: pglogrepl.LogicalReplication})
+	// Pass LSN 0 so PG uses the slot's confirmed_flush_lsn — resumes from last ack, no data loss
+	err = pglogrepl.StartReplication(ctx, conn, slotName, 0, pglogrepl.StartReplicationOptions{
+		PluginArgs: []string{
+			"proto_version '4'",
+			"publication_names '" + p.cfg.Publication + "'",
+			"streaming 'on'",
+		},
+	})
 	if err != nil {
 		return fmt.Errorf("start replication: %w", err)
 	}
-	log.Printf("[wal-agent] streaming from slot %s starting at %s", slotName, ident.XLogPos)
+	log.Printf("[wal-agent] streaming from slot %s (pgoutput v4, resume from slot position)", slotName)
 
-	// Connect WebSocket to Worker
 	if err := p.client.Connect(p.cfg.ReplicaID); err != nil {
 		return fmt.Errorf("connect websocket: %w", err)
 	}
 	defer p.client.Close()
 
-	state := &decoder.State{}
+	state := decoder.NewState()
 	sysident := ident
 	clientXLogPos := ident.XLogPos
 	standbyDeadline := time.Now().Add(10 * time.Second)
 
-	buf := make([]byte, 0, 1024)
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 
-		// Send periodic standby status updates
 		if time.Now().After(standbyDeadline) {
 			if err := p.sendStandbyStatus(ctx, conn, clientXLogPos); err != nil {
 				log.Printf("[wal-agent] standby status failed: %v", err)
@@ -116,7 +122,6 @@ func (p *Publisher) Run(ctx context.Context) error {
 				log.Printf("[wal-agent] parse keepalive: %v", err)
 				continue
 			}
-			log.Printf("[wal-agent] server keepalive: walEnd=%s replyRequested=%v", pkm.ServerWALEnd, pkm.ReplyRequested)
 			if pkm.ServerWALEnd > clientXLogPos {
 				clientXLogPos = pkm.ServerWALEnd
 			}
@@ -135,57 +140,114 @@ func (p *Publisher) Run(ctx context.Context) error {
 			if xld.WALStart > clientXLogPos {
 				clientXLogPos = xld.WALStart
 			}
-			// Decode the test_decoding text
-			text := string(xld.WALData)
-			for _, line := range splitLines(text) {
-				buf = append(buf, []byte(line)...)
-				if strings.HasSuffix(line, "COMMIT") || strings.HasPrefix(line, "COMMIT") {
-					// test_decoding lines are single-line; keep full buffer
+
+			// Set the commit LSN from the WAL position before handling the message
+			state.CommitLSN = xld.WALStart.String()
+
+			tx, err := p.parser.HandleMessage(xld.WALData, state)
+			if err != nil {
+				log.Printf("[wal-agent] parse error: %v", err)
+				continue
+			}
+			if tx != nil {
+				if tx.CommitLSN == "" {
+					tx.CommitLSN = xld.WALStart.String()
 				}
-				// If line is complete (has no dangling partial tuple), parse it
-				if isCompleteLine(line) {
-					tx, err := p.parser.ParseMessage(string(buf), state)
-					if err != nil {
-						log.Printf("[wal-agent] parse: %v", err)
-					}
-					buf = buf[:0]
-					if tx != nil {
-						if tx.CommitLSN == "" {
-							tx.CommitLSN = xld.WALStart.String()
-						}
-						if err := p.publish(tx); err != nil {
-							log.Printf("[wal-agent] publish failed: %v", err)
-							return fmt.Errorf("publish failed: %w", err)
-						} else {
-							sysident.XLogPos = xld.WALStart
-							if err := p.sendStandbyStatus(ctx, conn, clientXLogPos); err != nil {
-								log.Printf("[wal-agent] standby after publish: %v", err)
-							}
-						}
-					}
-				} else {
-					buf = append(buf, '\n')
+				if err := p.publish(tx); err != nil {
+					log.Printf("[wal-agent] publish failed: %v", err)
+					return fmt.Errorf("publish failed: %w", err)
+				}
+				sysident.XLogPos = xld.WALStart
+				if err := p.sendStandbyStatus(ctx, conn, clientXLogPos); err != nil {
+					log.Printf("[wal-agent] standby after publish: %v", err)
 				}
 			}
 		}
 	}
 }
 
+func (p *Publisher) cleanupStaleSlot(ctx context.Context, connStr string, slotName string) {
+	pgxCtx, err := pgx.Connect(ctx, connStr)
+	if err != nil {
+		return
+	}
+	defer pgxCtx.Close(ctx)
+
+	var active bool
+	var activePid *int32
+	err = pgxCtx.QueryRow(ctx,
+		"SELECT active, active_pid FROM pg_replication_slots WHERE slot_name = $1", slotName).Scan(&active, &activePid)
+	if err != nil || !active || activePid == nil {
+		return
+	}
+
+	var dead bool
+	err = pgxCtx.QueryRow(ctx,
+		"SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)", *activePid).Scan(&dead)
+	if err != nil || !dead {
+		log.Printf("[wal-agent] slot %s active with live PID %d, skipping cleanup", slotName, *activePid)
+		return
+	}
+
+	log.Printf("[wal-agent] slot %s held by dead PID %d, cleaning up", slotName, *activePid)
+	pgxCtx.Exec(ctx, fmt.Sprintf("SELECT pg_terminate_backend(%d)", *activePid))
+	pgxCtx.Exec(ctx, fmt.Sprintf("SELECT pg_replication_slot_advance('%s', pg_current_wal_lsn())", slotName))
+	log.Printf("[wal-agent] slot %s advanced to current WAL position", slotName)
+}
+
 func (p *Publisher) slotName() string {
-	// Each replica gets its own slot, or a shared slot if no replica ID is given.
 	if p.cfg.ReplicaID != "" {
 		return fmt.Sprintf("replica_slot_%s", p.cfg.ReplicaID)
 	}
 	return fmt.Sprintf("wal_agent_%s", p.cfg.ClientID)
 }
 
+// maxWSPayload is the safe max JSON payload size for WebSocket (Cloudflare limit is 128KB).
+const maxWSPayload = 100 * 1024 // 100KB safe margin
+
 func (p *Publisher) publish(tx *decoder.Transaction) error {
-	ack, err := p.client.SendTransaction(p.cfg.ReplicaID, tx)
-	if err != nil {
-		return err
+	if len(tx.Events) == 0 {
+		return nil
 	}
-	if ack != nil && ack.CommitLSN != "" {
-		log.Printf("[wal-agent] worker acked up to %s", ack.CommitLSN)
+
+	// Estimate if the transaction fits in a single WebSocket message.
+	// Rough heuristic: 300 bytes per event + 500 bytes envelope overhead.
+	estimatedSize := len(tx.Events)*300 + 500
+	if estimatedSize <= maxWSPayload {
+		ack, err := p.client.SendTransaction(p.cfg.ReplicaID, tx)
+		if err != nil {
+			return err
+		}
+		if ack != nil && ack.CommitLSN != "" {
+			log.Printf("[wal-agent] worker acked up to %s", ack.CommitLSN)
+		}
+		return nil
+	}
+
+	// Chunk large transactions to fit within WebSocket limit.
+	chunkSize := 100
+	var lastAck *ws.Ack
+	for i := 0; i < len(tx.Events); i += chunkSize {
+		end := i + chunkSize
+		if end > len(tx.Events) {
+			end = len(tx.Events)
+		}
+		chunk := &decoder.Transaction{
+			XID:       tx.XID,
+			CommitLSN: tx.CommitLSN,
+			Events:    tx.Events[i:end],
+		}
+		isLast := end >= len(tx.Events)
+		ack, err := p.client.SendTransaction(p.cfg.ReplicaID, chunk)
+		if err != nil {
+			return fmt.Errorf("chunk %d-%d: %w", i, end, err)
+		}
+		if isLast && ack != nil && ack.CommitLSN != "" {
+			lastAck = ack
+		}
+	}
+	if lastAck != nil {
+		log.Printf("[wal-agent] chunked tx acked up to %s (%d events in %d chunks)", lastAck.CommitLSN, len(tx.Events), (len(tx.Events)+chunkSize-1)/chunkSize)
 	}
 	return nil
 }
@@ -199,49 +261,11 @@ func (p *Publisher) sendStandbyStatus(ctx context.Context, conn *pgconn.PgConn, 
 	})
 }
 
-func splitLines(s string) []string {
-	return strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
-}
-
-func isCompleteLine(line string) bool {
-	line = strings.TrimSpace(line)
-	if line == "" {
-		return false
-	}
-	// Simple heuristic: test_decoding lines start with known prefixes.
-	return strings.HasPrefix(line, "BEGIN") ||
-		strings.HasPrefix(line, "COMMIT") ||
-		strings.HasPrefix(line, "table ") ||
-		strings.HasPrefix(line, "preparing ")
-}
-
-// SetLogger enables log output if not already configured.
 func SetLogger() {
 	log.SetOutput(os.Stdout)
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 }
 
-// ValidateConnStr is a small helper to avoid exposing passwords in logs.
-func redact(s string) string {
-	if i := strings.Index(s, "://"); i >= 0 {
-		prefix := s[:i+3]
-		rest := s[i+3:]
-		if at := strings.Index(rest, "@"); at >= 0 {
-			return prefix + "***@" + rest[at+1:]
-		}
-	}
-	return s
-}
-
-// ResolveLocalhost replaces 127.0.0.1 with a real IP where needed.
-func ResolveLocalhost(host string) string {
-	if host == "localhost" {
-		return "127.0.0.1"
-	}
-	return host
-}
-
-// IsNetworkError returns true for transient network errors.
 func IsNetworkError(err error) bool {
 	if err == nil {
 		return false

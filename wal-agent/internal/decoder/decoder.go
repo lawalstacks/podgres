@@ -1,25 +1,28 @@
 package decoder
 
 import (
+	"encoding/binary"
 	"fmt"
-	"regexp"
-	"strings"
+
+	"github.com/jackc/pglogrepl"
 )
 
 // ChangeType is the kind of DML operation.
 type ChangeType string
 
 const (
-	Insert ChangeType = "INSERT"
-	Update ChangeType = "UPDATE"
-	Delete ChangeType = "DELETE"
+	Insert  ChangeType = "INSERT"
+	Update  ChangeType = "UPDATE"
+	Delete  ChangeType = "DELETE"
+	Truncate ChangeType = "TRUNCATE"
 )
 
-// Column holds a decoded column value from test_decoding output.
+// Column holds a decoded column value from pgoutput text format.
 type Column struct {
-	Name  string      `json:"name"`
-	Type  string      `json:"type"`
-	Value interface{} `json:"value"`
+	Name      string      `json:"name"`
+	Type      string      `json:"type"`
+	Value     interface{} `json:"value"`
+	Unchanged bool        `json:"unchanged,omitempty"` // true if pgoutput sent 'u' (unchanged TOAST)
 }
 
 // Event is a single row-level change.
@@ -38,68 +41,31 @@ type Transaction struct {
 	Events   []Event `json:"events"`
 }
 
-// Parser converts test_decoding text output into structured transactions.
-type Parser struct{}
-
-func NewParser() *Parser { return &Parser{} }
-
-var (
-	beginRE  = regexp.MustCompile(`^BEGIN\s+(\d+)`)
-	commitRE = regexp.MustCompile(`^COMMIT\s+(\d+)`)
-	tableRE  = regexp.MustCompile(`^table\s+([^.]+)\.([^:]+):\s*(INSERT|UPDATE|DELETE):`)
-)
-
-// ParseMessage parses a single line of test_decoding output.
-// It accumulates state across a transaction and returns the transaction
-// when a COMMIT line is seen.
-func (p *Parser) ParseMessage(line string, state *State) (*Transaction, error) {
-	line = strings.TrimSpace(line)
-	if line == "" {
-		return nil, nil
-	}
-
-	if m := beginRE.FindStringSubmatch(line); m != nil {
-		state.Reset()
-		state.XID = parseInt(m[1])
-		return nil, nil
-	}
-
-	if m := commitRE.FindStringSubmatch(line); m != nil {
-		tx := Transaction{XID: state.XID, CommitLSN: state.CommitLSN, Events: state.Events}
-		state.Reset()
-		return &tx, nil
-	}
-
-	if m := tableRE.FindStringSubmatch(line); m != nil {
-		op := ChangeType(m[3])
-		event := Event{Schema: m[1], Table: m[2], Op: op}
-
-		rest := tableRE.ReplaceAllString(line, "")
-		rest = strings.TrimPrefix(rest, " ")
-
-		switch op {
-		case Insert:
-			event.NewRow = parseColumns(rest)
-		case Delete:
-			event.OldKey = parseColumns(rest)
-		case Update:
-			oldKey, newRow := splitUpdate(rest)
-			event.OldKey = parseColumns(oldKey)
-			event.NewRow = parseColumns(newRow)
-		}
-		state.Events = append(state.Events, event)
-		return nil, nil
-	}
-
-	// Unknown line — best-effort ignore
-	return nil, nil
+// RelationInfo caches column metadata from pgoutput Relation messages.
+type RelationInfo struct {
+	Namespace string
+	TableName string
+	Columns   []RelationColumnInfo
 }
 
-// State holds the transaction being accumulated.
+// RelationColumnInfo holds column metadata for a relation.
+type RelationColumnInfo struct {
+	Name string
+	OID  uint32
+}
+
+// State accumulates events across a pgoutput transaction.
 type State struct {
 	XID       int64
 	CommitLSN string
 	Events    []Event
+	Relations map[uint32]*RelationInfo // OID → relation metadata
+}
+
+func NewState() *State {
+	return &State{
+		Relations: make(map[uint32]*RelationInfo),
+	}
 }
 
 func (s *State) Reset() {
@@ -108,93 +74,188 @@ func (s *State) Reset() {
 	s.Events = nil
 }
 
-func splitUpdate(s string) (oldKey, newRow string) {
-	oldIdx := strings.Index(s, "old-key:")
-	newIdx := strings.Index(s, "new-tuple:")
-	if oldIdx == -1 || newIdx == -1 {
-		return "", s
-	}
-	return s[oldIdx+len("old-key:") : newIdx], s[newIdx+len("new-tuple:"):]
-}
+// Parser processes pgoutput binary messages and produces transactions.
+type Parser struct{}
 
-func parseColumns(s string) []Column {
-	var cols []Column
-	parts := splitColumns(s)
-	for _, p := range parts {
-		col := parseColumn(p)
-		if col != nil {
-			cols = append(cols, *col)
-		}
-	}
-	return cols
-}
+func NewParser() *Parser { return &Parser{} }
 
-// splitColumns splits a column list on top-level whitespace, respecting quoted strings.
-func splitColumns(s string) []string {
-	var parts []string
-	var buf strings.Builder
-	inQuote := false
-	skip := false
-	previous := ' '
-	for _, ch := range s {
-		if skip {
-			skip = false
-			continue
+// HandleMessage processes a single pgoutput logical replication message.
+// data is the WALData extracted from CopyData (pgoutput message bytes, no WAL framing).
+// Returns a Transaction when a Commit is received, nil otherwise.
+func (p *Parser) HandleMessage(data []byte, state *State) (*Transaction, error) {
+	firstByte := data[0]
+
+	// Handle pgoutput streaming messages (proto_version '4') before pglogrepl.Parse
+	// since pglogrepl.Parse doesn't recognize these message types.
+	switch firstByte {
+	case 'S': // StreamStart
+		return nil, nil
+	case 'E': // StreamStop
+		return nil, nil
+	case 'A': // StreamAbort
+		state.Reset()
+		return nil, nil
+	case 'c': // StreamCommit — extract LSN from payload (doc: 'c' + Xid(4) + Flags(1) + CommitLSN(8) + EndLSN(8) + Timestamp(8))
+		commitLSN := state.CommitLSN
+		if len(data) >= 14 {
+			lsn := pglogrepl.LSN(binary.BigEndian.Uint64(data[6:14]))
+			commitLSN = lsn.String()
 		}
-		if ch == '\'' && previous != '\\' {
-			inQuote = !inQuote
-			buf.WriteRune(ch)
-			previous = ch
-			continue
+		tx := Transaction{
+			XID:       state.XID,
+			CommitLSN: commitLSN,
+			Events:    state.Events,
 		}
-		if ch == '\\' && inQuote {
-			buf.WriteRune(ch)
-			previous = ch
-			skip = true
-			continue
+		state.Reset()
+		return &tx, nil
+	}
+
+	msg, err := pglogrepl.Parse(data)
+	if err != nil {
+		return nil, fmt.Errorf("pglogrepl parse: %w", err)
+	}
+
+	switch m := msg.(type) {
+	case *pglogrepl.BeginMessage:
+		state.Reset()
+		state.XID = int64(m.Xid)
+
+	case *pglogrepl.RelationMessage:
+		info := &RelationInfo{
+			Namespace: m.Namespace,
+			TableName: m.RelationName,
+			Columns:   make([]RelationColumnInfo, len(m.Columns)),
 		}
-		if ch == ' ' && !inQuote {
-			if buf.Len() > 0 {
-				parts = append(parts, buf.String())
-				buf.Reset()
+		for i, col := range m.Columns {
+			info.Columns[i] = RelationColumnInfo{
+				Name: col.Name,
+				OID:  col.DataType,
 			}
-			previous = ch
-			continue
 		}
-		buf.WriteRune(ch)
-		previous = ch
+		state.Relations[m.RelationID] = info
+
+	case *pglogrepl.InsertMessage:
+		info := state.Relations[m.RelationID]
+		if info == nil {
+			return nil, fmt.Errorf("unknown relation OID %d", m.RelationID)
+		}
+		row, err := decodeTupleText(m.Tuple, info)
+		if err != nil {
+			return nil, fmt.Errorf("decode insert tuple: %w", err)
+		}
+		state.Events = append(state.Events, Event{
+			Schema: info.Namespace,
+			Table:  info.TableName,
+			Op:     Insert,
+			NewRow: row,
+		})
+
+	case *pglogrepl.UpdateMessage:
+		info := state.Relations[m.RelationID]
+		if info == nil {
+			return nil, fmt.Errorf("unknown relation OID %d", m.RelationID)
+		}
+		event := Event{
+			Schema: info.Namespace,
+			Table:  info.TableName,
+			Op:     Update,
+		}
+		if m.OldTuple != nil {
+			oldKey, err := decodeTupleText(m.OldTuple, info)
+			if err != nil {
+				return nil, fmt.Errorf("decode update old tuple: %w", err)
+			}
+			event.OldKey = oldKey
+		}
+		if m.NewTuple != nil {
+			newRow, err := decodeTupleText(m.NewTuple, info)
+			if err != nil {
+				return nil, fmt.Errorf("decode update new tuple: %w", err)
+			}
+			event.NewRow = newRow
+		}
+		// Fill unchanged TOAST columns in oldKey from newRow values
+		for i := range event.OldKey {
+			if event.OldKey[i].Unchanged {
+				for _, nc := range event.NewRow {
+					if nc.Name == event.OldKey[i].Name {
+						event.OldKey[i].Value = nc.Value
+						event.OldKey[i].Unchanged = false
+						break
+					}
+				}
+			}
+		}
+		state.Events = append(state.Events, event)
+
+	case *pglogrepl.DeleteMessage:
+		info := state.Relations[m.RelationID]
+		if info == nil {
+			return nil, fmt.Errorf("unknown relation OID %d", m.RelationID)
+		}
+		key, err := decodeTupleText(m.OldTuple, info)
+		if err != nil {
+			return nil, fmt.Errorf("decode delete key: %w", err)
+		}
+		state.Events = append(state.Events, Event{
+			Schema: info.Namespace,
+			Table:  info.TableName,
+			Op:     Delete,
+			OldKey: key,
+		})
+
+	case *pglogrepl.TruncateMessage:
+		for _, relID := range m.RelationIDs {
+			info := state.Relations[relID]
+			if info == nil {
+				return nil, fmt.Errorf("truncate: unknown relation OID %d", relID)
+			}
+			state.Events = append(state.Events, Event{
+				Schema: info.Namespace,
+				Table:  info.TableName,
+				Op:     Truncate,
+			})
+		}
+
+	case *pglogrepl.CommitMessage:
+		tx := Transaction{
+			XID:       state.XID,
+			CommitLSN: state.CommitLSN,
+			Events:    state.Events,
+		}
+		// CommitLSN is set from XLogData WALStart in the publisher
+		state.Reset()
+		return &tx, nil
 	}
-	if buf.Len() > 0 {
-		parts = append(parts, buf.String())
-	}
-	return parts
+
+	return nil, nil
 }
 
-var columnRE = regexp.MustCompile(`^([^[]+)\[([^\]]+)\]:(.*)$`)
-
-func parseColumn(s string) *Column {
-	m := columnRE.FindStringSubmatch(strings.TrimSpace(s))
-	if m == nil {
-		return nil
+// decodeTupleText decodes a pgoutput text-format tuple into Columns.
+func decodeTupleText(tuple *pglogrepl.TupleData, info *RelationInfo) ([]Column, error) {
+	if tuple == nil {
+		return nil, nil
 	}
-	name := strings.TrimSpace(m[1])
-	colType := strings.TrimSpace(m[2])
-	val := strings.TrimSpace(m[3])
-	return &Column{Name: name, Type: colType, Value: parseValue(val)}
-}
+	cols := make([]Column, 0, len(tuple.Columns))
+	for i, col := range tuple.Columns {
+		var colName string
+		if i < len(info.Columns) {
+			colName = info.Columns[i].Name
+		} else {
+			colName = fmt.Sprintf("col%d", i)
+		}
 
-func parseValue(v string) interface{} {
-	if v == "null" {
-		return nil
+		switch col.DataType {
+		case 'n': // NULL
+			cols = append(cols, Column{Name: colName, Value: nil})
+		case 't': // text value
+			cols = append(cols, Column{Name: colName, Value: string(col.Data)})
+		case 'u': // unchanged TOAST
+			// Include column with Unchanged=true; value must be filled from NewTuple elsewhere
+			cols = append(cols, Column{Name: colName, Value: nil, Unchanged: true})
+		default:
+			return nil, fmt.Errorf("unsupported tuple data type: %c", col.DataType)
+		}
 	}
-	if len(v) >= 2 && v[0] == '\'' && v[len(v)-1] == '\'' {
-		return strings.ReplaceAll(v[1:len(v)-1], "\\'", "'")
-	}
-	return v
-}
-
-func parseInt(s string) int64 {
-	var v int64
-	fmt.Sscanf(s, "%d", &v)
-	return v
+	return cols, nil
 }

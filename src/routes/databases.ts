@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import { getSandbox } from '@cloudflare/sandbox';
 import { createDb, databases, desc, eq, ne, and, replicas, replicaState } from '../../db';
 import type { Env, Region } from '../types';
-import { getSandboxNamespace, getSandboxStub } from '../helpers';
+import { getSandboxNamespace, getSandboxStub, createReplicaQueue, deleteReplicaQueue } from '../helpers';
 import { TIER_FEATURES } from '../tiers';
 
 /**
@@ -380,6 +380,24 @@ app.get('/databases/:clientId/usage', async (c) => {
 	}
 });
 
+/**
+ * Provisions a read replica for a primary database.
+ *
+ * LIFECYCLE:
+ *   1. Validate region, verify primary DB exists and tier supports replicas
+ *   2. Check replica count hasn't hit the tier limit
+ *   3. Create a per-replica CF Queue (wal-{replicaId}) with push consumer
+ *   4. Insert D1 records (replicas table: provisioning status, replicaState: LSN tracking)
+ *   5. Trigger a fresh pgBackRest backup on the primary for diff-base restore
+ *   6. Fetch primary status + API keys, provision a new DO stub in replica mode
+ *   7. Update replica status to active/failed based on provision response
+ *
+ * PER-REPLICA QUEUE: Created before DO provisioning so the DO has queueId/queueName
+ * available for configuration during its provision handler. The queue is deleted
+ * during deprovisioning (DELETE route).
+ *
+ * @returns 202 with replicaId and status on success, 4xx/5xx on failure
+ */
 app.post('/databases/:clientId/replicas', async (c) => {
 	try {
 		const clientId = c.req.param('clientId');
@@ -392,7 +410,6 @@ app.post('/databases/:clientId/replicas', async (c) => {
 
 		const db = createDb(c.env.DB);
 
-		// Verify primary database exists and tier allows replicas
 		const primaryRows = await db.select().from(databases).where(eq(databases.clientId, clientId)).limit(1);
 		if (primaryRows.length === 0) return c.json({ error: 'Primary database not found' }, 404);
 
@@ -408,9 +425,11 @@ app.post('/databases/:clientId/replicas', async (c) => {
 			return c.json({ error: `Maximum replicas (${tierFeatures.maxReplicas}) reached for tier ${primary.tier}` }, 403);
 		}
 
-		// Generate replica ID and D1 records
 		const replicaId = `rep_${clientId.slice(0, 16)}_${Date.now().toString(36)}`;
 		const id = crypto.randomUUID();
+
+		const queue = await createReplicaQueue(c.env, replicaId);
+
 		await db.insert(replicas).values({
 			id,
 			clientId,
@@ -419,7 +438,8 @@ app.post('/databases/:clientId/replicas', async (c) => {
 			tier: primary.tier,
 			status: 'provisioning',
 			mode: 'read_only',
-			queueName: 'podgres-wal-events',
+			queueId: queue.queueId,
+			queueName: queue.queueName,
 		});
 		await db.insert(replicaState).values({
 			id: crypto.randomUUID(),
@@ -430,8 +450,13 @@ app.post('/databases/:clientId/replicas', async (c) => {
 			receivedLsn: '0/0',
 		});
 
-		// Fetch primary DO state to seed replica with auth credentials
 		const { stub: primaryStub } = await getSandboxStub(c.env, clientId);
+		const backupResp = await primaryStub.fetch('http://do/backup', { method: 'POST' });
+		if (!backupResp.ok) {
+			const errBody = await backupResp.json().catch(() => null) as { error?: string } | null;
+			return c.json({ error: `Primary backup failed: ${errBody?.error || backupResp.statusText}` }, 500);
+		}
+
 		const [primaryStatusResp, apiKeysResp] = await Promise.all([
 			primaryStub.fetch('http://do/status'),
 			primaryStub.fetch('http://do/api-keys'),
@@ -450,7 +475,6 @@ app.post('/databases/:clientId/replicas', async (c) => {
 			}
 		}
 
-		// Build replica DO stub (same tier as primary, separate ID)
 		const ns = getSandboxNamespace(c.env, primary.tier || 'free');
 		const replicaStub = ns.get(ns.idFromName(replicaId)) as any;
 
@@ -464,12 +488,27 @@ app.post('/databases/:clientId/replicas', async (c) => {
 				primaryClientId: clientId,
 				apiKeys,
 				dbPassword: primaryStatus.dbPassword,
+				queueId: queue.queueId,
+				queueName: queue.queueName,
 			}),
 		});
 
 		await db.update(replicas)
 			.set({ status: provisionResp.ok ? 'active' : 'failed', updatedAt: Math.floor(Date.now() / 1000) })
 			.where(eq(replicas.replicaId, replicaId));
+
+		// Push cache entry to primary DO (D1 bypass for WAL routing hot path)
+		if (provisionResp.ok) {
+			primaryStub.fetch('http://do/replica-cache/add', {
+				method: 'POST',
+				body: JSON.stringify({
+					replicaId,
+					queueId: queue.queueId,
+					queueName: queue.queueName,
+					tier: primary.tier,
+				}),
+			}).catch(() => console.error(`[replica-cache] add failed for ${replicaId}`));
+		}
 
 		const result = await provisionResp.json();
 		return c.json({
@@ -480,6 +519,33 @@ app.post('/databases/:clientId/replicas', async (c) => {
 			status: result.status === 'provisioning' ? 'provisioning' : (provisionResp.ok ? 'active' : 'failed'),
 			primaryClientId: clientId,
 		}, provisionResp.ok ? 202 : 500);
+	} catch (err: any) {
+		return c.json({ error: err.message }, 500);
+	}
+});
+
+/**
+ * Lists all active (non-deleted) replicas for a primary database.
+ * Returns selected fields suitable for display: replicaId, region, tier, status, mode, createdAt.
+ * Ordered by creation date descending (newest first).
+ *
+ * Deleted replicas are excluded via the status != 'deleted' filter.
+ */
+app.get('/databases/:clientId/replicas', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const db = createDb(c.env.DB);
+		const rows = await db.select({
+			replicaId: replicas.replicaId,
+			region: replicas.region,
+			tier: replicas.tier,
+			status: replicas.status,
+			mode: replicas.mode,
+			createdAt: replicas.createdAt,
+		}).from(replicas)
+			.where(and(eq(replicas.clientId, clientId), ne(replicas.status, 'deleted')))
+			.orderBy(desc(replicas.createdAt));
+		return c.json(rows);
 	} catch (err: any) {
 		return c.json({ error: err.message }, 500);
 	}
@@ -546,6 +612,41 @@ app.get('/databases/:clientId/replicas/:replicaId/status', async (c) => {
 	}
 });
 
+app.get('/databases/:clientId/replicas/:replicaId/debug/replicator', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const replicaId = c.req.param('replicaId');
+
+		const db = createDb(c.env.DB);
+		const row = await db.select().from(replicas)
+			.where(and(eq(replicas.clientId, clientId), eq(replicas.replicaId, replicaId)))
+			.limit(1);
+		if (row.length === 0) return c.json({ error: 'Replica not found' }, 404);
+
+		const ns = getSandboxNamespace(c.env, row[0].tier || 'free');
+		const replicaStub = ns.get(ns.idFromName(replicaId)) as any;
+		const response = await replicaStub.fetch('http://do/debug/replicator');
+		return response as any;
+	} catch (err: any) {
+		return c.json({ error: err.message }, 404);
+	}
+});
+
+/**
+ * Deprovisions a read replica and cleans up all associated resources.
+ *
+ * CLEANUP SEQUENCE:
+ *   1. Look up replica in D1; return 404 if not found
+ *   2. Destroy the replica DO stub (kills PG, removes R2 backups, stops replicator)
+ *   3. Delete the per-replica CF Queue (wal-{replicaId}) via CF Queues REST API
+ *   4. Soft-delete the D1 replicas row (status = 'deleted' — keeps record for audit)
+ *   5. Fully delete the replicaState row (LSN tracking no longer needed)
+ *
+ * Both DO destroy and Queue deletion are best-effort (caught errors) to ensure
+ * D1 cleanup always succeeds even if the DO or Queue is in a bad state.
+ *
+ * @returns { status: 'deleted', replicaId }
+ */
 app.delete('/databases/:clientId/replicas/:replicaId', async (c) => {
 	try {
 		const clientId = c.req.param('clientId');
@@ -561,6 +662,18 @@ app.delete('/databases/:clientId/replicas/:replicaId', async (c) => {
 		const ns = getSandboxNamespace(c.env, replica.tier || 'free');
 		const replicaStub = ns.get(ns.idFromName(replicaId)) as any;
 		await replicaStub.fetch('http://do/destroy', { method: 'POST' }).catch(() => {});
+
+		if (replica.queueId) {
+			await deleteReplicaQueue(c.env, replica.queueId).catch(() => {});
+		}
+
+		// Remove cache entry from primary DO (D1 bypass)
+		getSandboxStub(c.env, clientId).then(({ stub }) =>
+			stub.fetch('http://do/replica-cache/remove', {
+				method: 'POST',
+				body: JSON.stringify({ replicaId }),
+			})
+		).catch(() => console.error(`[replica-cache] remove failed for ${replicaId}`));
 
 		await db.update(replicas)
 			.set({ status: 'deleted' })
