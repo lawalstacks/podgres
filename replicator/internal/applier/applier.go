@@ -29,9 +29,10 @@ func (a *Applier) Close() {
 }
 
 type Column struct {
-	Name  string      `json:"name"`
-	Type  string      `json:"type"`
-	Value interface{} `json:"value"`
+	Name      string      `json:"name"`
+	Type      string      `json:"type"`
+	Value     interface{} `json:"value"`
+	Unchanged bool        `json:"unchanged,omitempty"`
 }
 
 type Event struct {
@@ -97,7 +98,7 @@ func (a *Applier) buildSQL(ev Event) string {
 			cols[i] = fmt.Sprintf(`"%s"`, c.Name)
 			vals[i] = escapeValue(c.Value)
 		}
-		return fmt.Sprintf(`INSERT INTO %s (%s) VALUES (%s) ON CONFLICT DO NOTHING`,
+		return fmt.Sprintf(`INSERT INTO %s (%s) VALUES (%s)`,
 			table, strings.Join(cols, ", "), strings.Join(vals, ", "))
 
 	case "UPDATE":
@@ -119,12 +120,22 @@ func (a *Applier) buildSQL(ev Event) string {
 		if len(ev.OldKey) == 0 {
 			return ""
 		}
-		whereClauses := make([]string, len(ev.OldKey))
-		for i, c := range ev.OldKey {
-			whereClauses[i] = escapeWhere(c)
+		// Skip unchanged TOAST columns from WHERE — we don't have their values
+		var whereClauses []string
+		for _, c := range ev.OldKey {
+			if c.Unchanged {
+				continue
+			}
+			whereClauses = append(whereClauses, escapeWhere(c))
+		}
+		if len(whereClauses) == 0 {
+			return ""
 		}
 		return fmt.Sprintf(`DELETE FROM %s WHERE %s`,
 			table, strings.Join(whereClauses, " AND "))
+
+	case "TRUNCATE":
+		return fmt.Sprintf(`TRUNCATE TABLE %s`, table)
 
 	default:
 		return ""
@@ -149,9 +160,11 @@ func escapeValue(v interface{}) string {
 		return "FALSE"
 	case string:
 		escaped := strings.ReplaceAll(val, "'", "''")
+		escaped = strings.ReplaceAll(escaped, "\\", "\\\\")
 		return fmt.Sprintf("'%s'", escaped)
 	default:
 		escaped := strings.ReplaceAll(fmt.Sprintf("%v", val), "'", "''")
+		escaped = strings.ReplaceAll(escaped, "\\", "\\\\")
 		return fmt.Sprintf("'%s'", escaped)
 	}
 }

@@ -4,8 +4,8 @@ import type { Env, Region, Tier } from '../types';
 import { TIERS } from '../types';
 import { classifyQuery, writeQueryMetric } from '../metrics';
 import { recordUsageDirect, getUsageSummary, recordComputeSession, canRunQuery, recordStorageUsage } from '../billing';
-import { createDb, eq, databases, replicaState } from '../../db';
-import { getSandboxNamespace } from '../helpers';
+import { createDb, eq, and, databases, replicas, replicaState } from '../../db';
+import { getSandboxNamespace, sendQueueMessage } from '../helpers';
 
 const WS_BRIDGE_PORT = 5434;
 
@@ -180,6 +180,13 @@ export class PodgresSandboxBase extends Sandbox {
 	protected tuneConfig!: TunedConfig;
 	sleepAfter = '30m';
 
+	/**
+	 * In-memory replica topology cache — eliminates D1 queries from the WAL replication
+	 * hot path (both DML and DDL). Updated via RPC on provision/deprovision.
+	 * Keyed by replicaId, each entry stores queue routing info.
+	 */
+	private replicaCache: Map<string, { queueId: string | null; queueName: string | null; tier: string }> = new Map();
+
 	constructor(state: DurableObjectState, env: Env) {
 		super(state as any, env);
 		this.doState = state;
@@ -208,6 +215,8 @@ export class PodgresSandboxBase extends Sandbox {
 					primaryClientId?: string;
 					apiKeys?: Record<string, ApiKeyEntry>;
 					dbPassword?: string;
+					queueId?: string;
+					queueName?: string;
 				};
 				const { clientId, region } = body;
 				const provisionConfig = {
@@ -218,6 +227,9 @@ export class PodgresSandboxBase extends Sandbox {
 					primaryClientId: body.primaryClientId,
 					apiKeys: body.apiKeys,
 					dbPassword: body.dbPassword,
+					queueId: body.queueId,
+					queueName: body.queueName,
+					replicaId: body.mode === 'replica' ? clientId : undefined,
 				};
 				await this.doState.storage.put('provision_config', provisionConfig);
 				this.doState.waitUntil(this.doProvision(clientId, region));
@@ -232,14 +244,33 @@ export class PodgresSandboxBase extends Sandbox {
 				return Response.json({ status: 'unknown' });
 			}
 
+			if (url.pathname === '/backup' && request.method === 'POST') {
+				const provisionConfig = await this.doState.storage.get<any>('provision_config');
+				const clientId = provisionConfig?.clientId;
+				const isReplica = provisionConfig?.mode === 'replica';
+				if (!clientId || isReplica) {
+					return Response.json({ error: 'Backup only supported on primary databases' }, { status: 400 });
+				}
+				await this.setupPgBackRestConfig(clientId);
+				const bp = await this.exec(`su postgres -c 'pgbackrest --stanza=podgres --type=diff backup'`);
+				if (bp.exitCode !== 0) {
+					const err = (bp.stderr || bp.stdout || 'unknown').trim();
+					console.error(`[PodgresSandbox] pre-replica backup failed: ${err}`);
+					return Response.json({ error: `Backup failed: ${err}` }, { status: 500 });
+				}
+				console.log(`[PodgresSandbox] pre-replica backup ok for ${clientId}`);
+				return Response.json({ status: 'backup_ok' });
+			}
+
 			if (url.pathname === '/stop' && request.method === 'POST') {
 				const provisionConfig = await this.doState.storage.get<any>('provision_config');
 				const clientId = provisionConfig?.clientId;
 				const isReplica = provisionConfig?.mode === 'replica';
 				if (clientId && !isReplica) {
 					await this.setupPgBackRestConfig(clientId);
-					await this.exec(`pgbackrest --stanza=podgres --type=diff backup`).catch(() => { });
+					await this.exec(`su postgres -c 'pgbackrest --stanza=podgres --type=diff backup'`).catch(() => { });
 				}
+				await this.doState.storage.deleteAlarm();
 				const r = Response.json({ status: 'stopped' });
 				this.doState.waitUntil(this.destroy());
 				return r;
@@ -428,6 +459,111 @@ export class PodgresSandboxBase extends Sandbox {
 		}
 	}
 
+	// ─── Queue delivery via push consumer — no polling needed ─────────
+
+	async alarm(): Promise<void> {
+		// No-op: push consumer delivers to Worker's queue() handler, which routes to DO via RPC
+	}
+
+	private async applyWalEventsFromQueue(commitLsn: string, events: Array<{
+		schema: string;
+		table: string;
+		op: string;
+		oldKey?: Array<{ name: string; type: string; value: any }>;
+		newRow?: Array<{ name: string; type: string; value: any }>;
+	}>): Promise<{ applied: number }> {
+		const result = await this.doState.storage.get<any>('provision_result');
+		if (!result) return { applied: 0 };
+
+		const provisionConfig = await this.doState.storage.get<any>('provision_config');
+		const clientId = result.clientId as string;
+		const db = result.user || 'podgres';
+
+		// Check D1 checkpoint — skip if already applied
+		const env = this.env as Env;
+		const dbInst = createDb(env.DB);
+		const replicaId = provisionConfig?.replicaId || clientId;
+		const stateRows = await dbInst.select().from(replicaState).where(eq(replicaState.replicaId, replicaId)).limit(1);
+		if (stateRows.length > 0) {
+			const storedLsn = stateRows[0].appliedLsn || '0/0';
+			if (compareLsn(commitLsn, storedLsn) <= 0) {
+				return { applied: 0 };
+			}
+		}
+
+		// Check if replicator sidecar is running
+		const replicatorProcId = await this.doState.storage.get<string>('replicator_proc_id');
+		let replicatorRunning = false;
+		if (replicatorProcId) {
+			const processes = await this.listProcesses();
+			replicatorRunning = processes.some((p) => p.id === replicatorProcId);
+		}
+
+		if (replicatorRunning) {
+			try {
+				const seq = Date.now();
+				const batchFile = `/tmp/wal_queue/${seq}.json`;
+				const resultFile = `/tmp/wal_queue/done/${seq}.json.result`;
+				await this.writeFile(batchFile, JSON.stringify({ commitLsn, events }));
+
+				for (let i = 0; i < 100; i++) {
+					await new Promise((r) => setTimeout(r, 100));
+					const check = await this.exec(`test -f ${resultFile} && echo ready || echo waiting`);
+					if (check.stdout.trim() === 'ready') {
+						const resultData = await this.exec(`cat ${resultFile}`);
+						const parsed = JSON.parse(resultData.stdout.trim()) as { applied: number; error?: string };
+						await this.exec(`rm -f ${resultFile}`);
+						if (parsed.error) return { applied: 0 };
+						return { applied: parsed.applied || 0 };
+					}
+				}
+				console.error(`[queue-poll] replicator timeout for batch ${seq}`);
+			} catch (err: any) {
+				console.error(`[queue-poll] replicator file error: ${err.message}`);
+			}
+		}
+
+		// Fallback to sql-bridge
+		let applied = 0;
+		for (const event of events) {
+			try {
+				const sql = this.buildReplaySQL(event);
+				if (!sql) continue;
+				await this.writeFile('/tmp/wal_replay.json', JSON.stringify({ sql, params: [] }));
+				const res = await this.exec(`/usr/local/bin/sql-bridge -file /tmp/wal_replay.json -db ${db} -timeout 30`);
+				if (res.exitCode === 0) applied++;
+			} catch { }
+		}
+		return { applied };
+	}
+
+	private async updateLsnCheckpoint(commitLsn: string): Promise<void> {
+		try {
+			const provisionConfig = await this.doState.storage.get<any>('provision_config');
+			const result = await this.doState.storage.get<any>('provision_result');
+			const clientId = result?.clientId as string;
+			const replicaId = provisionConfig?.replicaId || clientId;
+			const env = this.env as Env;
+			const dbInst = createDb(env.DB);
+			const now = Math.floor(Date.now() / 1000);
+			await dbInst.insert(replicaState).values({
+				id: `rs_${replicaId}`,
+				clientId,
+				replicaId,
+				appliedLsn: commitLsn,
+				receivedLsn: commitLsn,
+				primaryClientId: provisionConfig?.primaryClientId || clientId,
+				lastHeartbeat: now,
+				updatedAt: now,
+			}).onConflictDoUpdate({
+				target: replicaState.replicaId,
+				set: { appliedLsn: commitLsn, receivedLsn: commitLsn, lastHeartbeat: now, updatedAt: now },
+			});
+		} catch (err: any) {
+			console.error(`[queue-poll] checkpoint write error: ${err.message}`);
+		}
+	}
+
 	private async createQueryUser(password: string): Promise<{ user: string; password: string }> {
 		const user = 'podgres';
 		const sql = `CREATE USER ${user} WITH SUPERUSER PASSWORD '${password}';\nCREATE DATABASE ${user} OWNER ${user};\nGRANT ALL PRIVILEGES ON DATABASE ${user} TO ${user};\nALTER USER ${user} SET search_path TO public, pg_stat_statements_schema;\n`;
@@ -603,6 +739,9 @@ export class PodgresSandboxBase extends Sandbox {
 				primaryClientId?: string;
 				apiKeys?: Record<string, ApiKeyEntry>;
 				dbPassword?: string;
+				queueId?: string;
+				queueName?: string;
+				replicaId?: string;
 			}>('provision_config')) || { clientId, region, tier: this.tier, mode: 'primary' };
 
 			const isReplica = provisionConfig.mode === 'replica';
@@ -626,7 +765,7 @@ export class PodgresSandboxBase extends Sandbox {
 			// Check for existing backups
 			let hasBackup = false;
 			try {
-				const backupInfo = await this.exec(`pgbackrest --stanza=podgres info --output=json`);
+				const backupInfo = await this.exec(`su postgres -c 'pgbackrest --stanza=podgres info --output=json'`);
 				if (backupInfo.exitCode === 0) {
 					const info = JSON.parse(backupInfo.stdout);
 					hasBackup = info.length > 0 && info[0].backup && info[0].backup.length > 0;
@@ -643,7 +782,7 @@ export class PodgresSandboxBase extends Sandbox {
 			if (hasBackup) {
 				// pgBackRest delta restore (only downloads changed files)
 				await this.exec(`su - postgres -c "mkdir -p ${PGDATA}"`);
-				await this.exec(`pgbackrest --stanza=podgres --delta restore`);
+				await this.exec(`su postgres -c 'pgbackrest --stanza=podgres --delta restore'`);
 				await this.writeFile(`${PGDATA}/postgresql.conf`, generatePostgresConf(clientId, this.tuneConfig, { readOnly: false }));
 				await this.exec(`chown -R postgres:postgres ${PGDATA}`);
 				await this.configurePgHba();
@@ -680,16 +819,14 @@ export class PodgresSandboxBase extends Sandbox {
 				await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -c 'CREATE SCHEMA IF NOT EXISTS pg_stat_statements_schema; CREATE EXTENSION IF NOT EXISTS pg_stat_statements SCHEMA pg_stat_statements_schema;'"`);
 
 				// Create stanza (must be done before first backup)
-				const stanzaResult = await this.exec(`pgbackrest --stanza=podgres stanza-create`);
+				const stanzaResult = await this.exec(`su postgres -c 'pgbackrest --stanza=podgres stanza-create'`);
 				if (stanzaResult.exitCode !== 0) {
 					console.error(`[PodgresSandbox] stanza-create failed: ${stanzaResult.stderr || stanzaResult.stdout}`);
 				} else {
 					console.log(`[PodgresSandbox] stanza-create ok`);
 				}
-				// stanza-create runs as root — fix ownership so postgres archiver can read
-				await this.exec('chown -R postgres:postgres /var/lib/pgbackrest /var/log/pgbackrest /var/spool/pgbackrest');
 
-				const bp = await this.exec(`pgbackrest --stanza=podgres --type=full backup`);
+				const bp = await this.exec(`su postgres -c 'pgbackrest --stanza=podgres --type=full backup'`);
 				if (bp.exitCode !== 0) {
 					backupError = (bp.stderr || bp.stdout || 'unknown error').trim();
 					console.error(`[PodgresSandbox] pgbackrest backup failed: ${backupError}`);
@@ -782,6 +919,7 @@ export class PodgresSandboxBase extends Sandbox {
 						console.error(`[PodgresSandbox] replicator start failed: ${e.message}`),
 					),
 				);
+			// Push consumer handles queue delivery — no polling needed
 			}
 
 			this.doState.waitUntil(this.ensureWSBridge(clientId).catch((e) =>
@@ -804,12 +942,12 @@ export class PodgresSandboxBase extends Sandbox {
 		// Try pgBackRest first
 		try {
 			await this.setupPgBackRestConfig(restoreClientId);
-			const pgbrInfo = await this.exec(`pgbackrest --stanza=podgres info --output=json`);
+			const pgbrInfo = await this.exec(`su postgres -c 'pgbackrest --stanza=podgres info --output=json'`);
 			if (pgbrInfo.exitCode === 0) {
 				const info = JSON.parse(pgbrInfo.stdout);
 				if (info.length > 0 && info[0].backup && info[0].backup.length > 0) {
 					console.log(`[PodgresSandbox] Restoring from pgBackRest backup (client=${restoreClientId})`);
-					await this.exec(`pgbackrest --stanza=podgres --delta restore`);
+					await this.exec(`su postgres -c 'pgbackrest --stanza=podgres --delta restore'`);
 					return;
 				}
 			}
@@ -851,8 +989,8 @@ exec /usr/local/bin/wal-g "$@"
 			// Take pgBackRest backup for future restores
 			console.log(`[PodgresSandbox] Taking pgBackRest backup for future restores`);
 			await this.setupPgBackRestConfig(clientId);
-			await this.exec(`pgbackrest --stanza=podgres stanza-create`).catch(() => { });
-			await this.exec(`pgbackrest --stanza=podgres --type=full backup`).catch(() => { });
+			await this.exec(`su postgres -c 'pgbackrest --stanza=podgres stanza-create'`).catch(() => { });
+			await this.exec(`su postgres -c 'pgbackrest --stanza=podgres --type=full backup'`).catch(() => { });
 
 			return;
 		}
@@ -988,6 +1126,7 @@ exec /usr/local/bin/wal-g "$@"
 					console.error(`[PodgresSandbox] replicator cold-start failed: ${e.message}`),
 				),
 			);
+			// Push consumer handles queue delivery — no polling needed
 		}
 	}
 
@@ -1114,19 +1253,39 @@ exec /usr/local/bin/wal-g "$@"
 		await this.doState.storage.put('ws_bridge_proc_id', proc.id);
 	}
 
+	/**
+	 * Executes a SQL query against the embedded PostgreSQL instance and handles
+	 * DDL/DCL replication to read replicas.
+	 *
+	 * LIFECYCLE:
+	 *   1. Check provisioning state, billing balance, and disk guard
+	 *   2. Classify query as read/write/multi; block writes on replicas
+	 *   3. Execute via sql-bridge subprocess (timeout: 30s)
+	 *   4. Record usage metrics and storage deltas
+	 *   5. If DDL/DCL, push schema changes to all active replicas:
+	 *        - Replicas with per-replica queues: via sendQueueMessage() (direct)
+	 *        - Replicas without per-replica queues: via WAL_EVENTS_QUEUE (shared fallback)
+	 *   6. Return query result with disk headers
+	 *
+	 * DDL REPLICATION ARCHITECTURE:
+	 *   handleQuery() sends DDL directly to per-replica queues to avoid the shared
+	 *   queue bottleneck. The per-replica queue's push consumer routes to the
+	 *   target DO's /wal-ddl endpoint. The shared queue handler is filtered to
+	 *   legacy-only replicas (no per-replica queue), preventing double-delivery.
+	 *
+	 * @returns JSON response with query results or error
+	 */
 	private async handleQuery(request: Request): Promise<Response> {
 		const result = await this.doState.storage.get<any>('provision_result');
 		if (!result) return Response.json({ error: 'Not provisioned' }, { status: 400 });
 
 		const provisionConfig = await this.doState.storage.get<any>('provision_config');
 		const isReplica = provisionConfig?.mode === 'replica';
-		// Replicas bill against the primary; direct DBs bill against themselves.
 		const billingClientId = provisionConfig?.primaryClientId || (result.clientId as string);
 
 		const clientId = result.clientId as string;
 		await this.ensurePostgres(clientId);
 
-		// Check balance before executing query (replicas charge the primary)
 		try {
 			const check = await canRunQuery((this.env as Env).DB, billingClientId, this.tier);
 			if (!check.allowed) {
@@ -1142,12 +1301,10 @@ exec /usr/local/bin/wal-g "$@"
 		const db = result.user || 'podgres';
 		const queryType = classifyQuery(sql);
 
-		// Replicas are read-only: block write and mixed-statement queries at the DO layer
 		if (isReplica && (queryType === 'write' || queryType === 'multi')) {
 			return Response.json({ error: 'Read-only replica: write queries are not allowed' }, { status: 403 });
 		}
 
-		// Disk guard — check before executing
 		let diskInfo: { usedMB: number; totalMB: number; percent: number; limitMB: number } | undefined;
 		try {
 			const diskCheck = await this.checkDiskGuard(clientId, queryType);
@@ -1159,7 +1316,6 @@ exec /usr/local/bin/wal-g "$@"
 				});
 			}
 		} catch {
-			// best-effort — don't block on disk check failure
 		}
 
 		let bridgeStart = 0;
@@ -1186,24 +1342,43 @@ exec /usr/local/bin/wal-g "$@"
 				recordUsageDirect((this.env as Env).DB, billingClientId, this.tier, durationMs, queryType, rowCount)
 			);
 
-			// Track storage on write queries (every write may change data size)
 			if (queryType === 'write' || queryType === 'multi') {
 				this.measureAndRecordStorage(billingClientId, db);
 			}
 
-			// DDL replication: if this is a primary and the query is DDL, push to WAL queue for replicas
-			if (!isReplica && /^\s*(CREATE|ALTER|DROP|TRUNCATE)\b/i.test(sql.trim())) {
+			if (!isReplica && /^\s*(CREATE|ALTER|DROP|TRUNCATE|COMMENT|GRANT|REVOKE)\b/i.test(sql.trim())) {
 				try {
 					const env = this.env as Env;
-					await env.WAL_EVENTS_QUEUE.send({
-						clientId,
-						type: 'ddl',
-						payload: { sql },
-						timestamp: Date.now(),
-					});
-					console.log(`[ddl-replicate] queued DDL for ${clientId}: ${sql.substring(0, 100)}`);
+					const db = createDb(env.DB);
+					const replicaRows = await db.select().from(replicas)
+						.where(and(eq(replicas.clientId, clientId), eq(replicas.status, 'active')));
+
+					let hasLegacyReplica = false;
+					for (const replica of replicaRows) {
+						if (replica.queueId && replica.queueName && replica.queueName !== 'podgres-wal-events') {
+							await sendQueueMessage(env, replica.queueId, {
+								clientId,
+								replicaId: replica.replicaId,
+								type: 'ddl',
+								payload: { sql },
+								timestamp: Date.now(),
+							});
+						} else {
+							hasLegacyReplica = true;
+						}
+					}
+
+					if (hasLegacyReplica) {
+						await env.WAL_EVENTS_QUEUE.send({
+							clientId,
+							type: 'ddl',
+							payload: { sql },
+							timestamp: Date.now(),
+						});
+					}
+					console.log(`[ddl-replicate] sent DDL for ${clientId}: ${sql.substring(0, 100)} (${replicaRows.length} replicas)`);
 				} catch (err: any) {
-					console.error(`[ddl-replicate] queue send failed: ${err.message}`);
+					console.error(`[ddl-replicate] failed: ${err.message}`);
 				}
 			}
 
@@ -1228,6 +1403,30 @@ exec /usr/local/bin/wal-g "$@"
 		}
 	}
 
+	/**
+	 * Replays a batch of WAL transaction events on a read replica.
+	 *
+	 * INVOCATION:
+	 *   Called by the queue push consumer (per-replica or shared) via the
+	 *   /wal-replay DO endpoint. The caller passes commitLsn + events array.
+	 *
+	 * COLD START HANDLING:
+	 *   If PG isn't running yet (e.g., events arrive before pgBackRest restore
+	 *   completes), ensurePostgres() blocks until ready. If the subprocess
+	 *   launch fails, returns 503 to signal the queue to retry.
+	 *
+	 * REPLAY LOGIC:
+	 *   1. D1 checkpoint check — skip batch if appliedLsn >= incoming commitLsn
+	 *   2. Determine replay engine:
+	 *        a) Replicator sidecar (preferred): uses a running replicator process
+	 *           for efficient row-level replay with schema cache
+	 *        b) Direct sql-bridge fallback: per-event SQL generation for cases
+	 *           where the replicator hasn't started or is reloading
+	 *   3. Track missing tables and commit the batch
+	 *   4. Return applied count so the queue handler updates D1 checkpoint
+	 *
+	 * @returns { applied, missingTables } — caller updates replicaState.appliedLsn
+	 */
 	private async handleWalReplay(request: Request): Promise<Response> {
 		const result = await this.doState.storage.get<any>('provision_result');
 		if (!result) return Response.json({ error: 'Not provisioned' }, { status: 400 });
@@ -1237,8 +1436,6 @@ exec /usr/local/bin/wal-g "$@"
 			return Response.json({ error: 'WAL replay only accepted on replicas' }, { status: 403 });
 		}
 
-		// Ensure PG is running before replaying — handles cold-start where events
-		// arrive before pgBackRest restore completes
 		try {
 			await this.ensurePostgres(result.clientId as string);
 		} catch (err: any) {
@@ -1264,7 +1461,6 @@ exec /usr/local/bin/wal-g "$@"
 		const clientId = result.clientId as string;
 		const db = result.user || 'podgres';
 
-		// Check D1 checkpoint — skip if this LSN was already applied
 		try {
 			const env = this.env as Env;
 			const dbInst = createDb(env.DB);
@@ -1432,15 +1628,18 @@ exec /usr/local/bin/wal-g "$@"
 
 	private buildReplaySQL(event: { schema: string; table: string; op: string; oldKey?: any[]; newRow?: any[] }): string | null {
 		const table = `${event.schema}.${event.table}`;
-		const esc = (v: any) => v === null ? 'NULL' : typeof v === 'number' ? String(v) : `'${String(v).replace(/'/g, "''")}'`;
-		const whereClause = (cols: any[]) => cols.map(c => c.value === null ? `"${c.name}" IS NULL` : `"${c.name}" = ${esc(c.value)}`).join(' AND ');
+		const esc = (v: any) => v === null ? 'NULL' : typeof v === 'number' ? String(v) : `'${String(v).replace(/'/g, "''").replace(/\\/g, "\\\\")}'`;
+		const whereClause = (cols: any[]) => cols
+			.filter(c => !c.unchanged)
+			.map(c => c.value === null ? `"${c.name}" IS NULL` : `"${c.name}" = ${esc(c.value)}`)
+			.join(' AND ');
 
 		switch (event.op) {
 			case 'INSERT': {
 				if (!event.newRow?.length) return null;
 				const cols = event.newRow.map(c => `"${c.name}"`).join(', ');
 				const vals = event.newRow.map(c => esc(c.value)).join(', ');
-				return `INSERT INTO ${table} (${cols}) VALUES (${vals}) ON CONFLICT DO NOTHING;`;
+				return `INSERT INTO ${table} (${cols}) VALUES (${vals});`;
 			}
 			case 'UPDATE': {
 				if (!event.newRow?.length || !event.oldKey?.length) return null;
@@ -1450,6 +1649,9 @@ exec /usr/local/bin/wal-g "$@"
 			case 'DELETE': {
 				if (!event.oldKey?.length) return null;
 				return `DELETE FROM ${table} WHERE ${whereClause(event.oldKey)};`;
+			}
+			case 'TRUNCATE': {
+				return `TRUNCATE TABLE ${table};`;
 			}
 			default:
 				return null;
@@ -1742,7 +1944,7 @@ exec /usr/local/bin/wal-g "$@"
 			const isReplica = provisionConfig?.mode === 'replica';
 			if (clientId && !isReplica) {
 				await this.setupPgBackRestConfig(clientId);
-				const bp = await this.exec(`pgbackrest --stanza=podgres --type=diff backup`);
+				const bp = await this.exec(`su postgres -c 'pgbackrest --stanza=podgres --type=diff backup'`);
 				if (bp.exitCode !== 0) {
 					console.error(`[PodgresSandbox] destroy pgbackrest failed: ${bp.stderr || bp.stdout}`);
 				}
@@ -1772,6 +1974,7 @@ exec /usr/local/bin/wal-g "$@"
 			}
 		}
 
+		await this.doState.storage.deleteAlarm();
 		await this.destroy();
 		return Response.json({ status: 'destroyed' });
 	}

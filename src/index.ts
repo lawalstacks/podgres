@@ -10,7 +10,7 @@ import {
 	PodgresSandboxBusiness,
 	PodgresSandboxEnterprise,
 } from './do/PodgresSandbox';
-import { getSandboxStub, getSandboxNamespace } from './helpers';
+import { getSandboxStub, getSandboxNamespace, sendQueueMessage } from './helpers';
 import { createDb, eq, and, replicas, replicaState } from '../db';
 import databaseRoutes from './routes/databases';
 import adminRoutes from './routes/admin';
@@ -25,8 +25,12 @@ app.route('/v1', ormProxyRoutes);
 app.get('/health', (c) => c.json({ ok: true }));
 
 /**
- * Compares two PostgreSQL LSN strings (e.g. "0/3000060").
- * Returns negative if a < b, 0 if equal, positive if a > b.
+ * Compares two PostgreSQL LSN (Log Sequence Number) strings.
+ *
+ * LSN format: "X/Y" where X and Y are 32-bit hex integers.
+ * Example: "0/3000060" represents byte offset 0x3000060 in the WAL stream.
+ *
+ * @returns Negative if a < b, 0 if equal, positive if a > b
  */
 function compareLsn(a: string, b: string): number {
 	const [aHi, aLo] = a.split('/').map(Number);
@@ -55,9 +59,19 @@ export {
  *
  * PROTOCOL:
  * After upgrade, the server socket reads JSON messages and immediately
- * forwards them to WAL_EVENTS_QUEUE. Each successful Queue send is
- * acknowledged with {"commitLsn":"..."}. The publisher uses the ACK
- * to advance the replication slot's restart_lsn.
+ * forwards them to per-replica queues (or the shared WAL_EVENTS_QUEUE
+ * for legacy replicas). Each successful Queue send is acknowledged
+ * with {"commitLsn":"..."}. The publisher uses the ACK to advance the
+ * replication slot's restart_lsn.
+ *
+ * ROUTING (per-replica queue path):
+ *   - Queries D1 for active replicas on every message
+ *   - Replicas with queueId/queueName != 'podgres-wal-events' get
+ *     direct per-replica delivery via sendQueueMessage()
+ *   - Replicas without a per-replica queue fall back to the shared
+ *     WAL_EVENTS_QUEUE for shared queue handler processing
+ *
+ * @returns 101 WebSocket upgrade on success, 404/401/426 on failure
  */
 async function handleWALIngest(request: Request, env: Env): Promise<Response> {
 	const url = new URL(request.url);
@@ -78,7 +92,6 @@ async function handleWALIngest(request: Request, env: Env): Promise<Response> {
 		return new Response('unauthorized', { status: 401 });
 	}
 
-	// Accept WebSocket and return 101 immediately — auth check runs async after.
 	const webSocketPair = new WebSocketPair();
 	const [client, server] = Object.values(webSocketPair);
 	server.accept();
@@ -96,14 +109,43 @@ async function handleWALIngest(request: Request, env: Env): Promise<Response> {
 				timestamp?: number;
 			};
 
-			console.log(`[wal-ingest] sending to queue: type=${parsed.type} commitLsn=${parsed.payload?.commitLsn} events=${parsed.payload?.events?.length || 0}`);
-			await env.WAL_EVENTS_QUEUE.send({
-				clientId: parsed.clientId || clientId,
-				replicaId: parsed.replicaId || null,
-				type: parsed.type || 'transaction',
-				payload: parsed.payload,
-				timestamp: parsed.timestamp || Date.now(),
-			});
+			const db = createDb(env.DB);
+			const msgClientId = parsed.clientId || clientId;
+
+			const activeReplicas = await db.select().from(replicas)
+				.where(and(eq(replicas.clientId, msgClientId), eq(replicas.status, 'active')));
+
+			if (activeReplicas.length === 0) {
+				console.log(`[wal-ingest] no active replicas for ${msgClientId}, sending to shared queue`);
+				await env.WAL_EVENTS_QUEUE.send({
+					clientId: msgClientId,
+					replicaId: null,
+					type: parsed.type || 'transaction',
+					payload: parsed.payload,
+					timestamp: parsed.timestamp || Date.now(),
+				});
+			} else {
+				console.log(`[wal-ingest] ${activeReplicas.length} active replicas for ${msgClientId}`);
+				const msgBody = {
+					clientId: msgClientId,
+					type: parsed.type || 'transaction',
+					payload: parsed.payload,
+					timestamp: parsed.timestamp || Date.now(),
+				};
+
+			for (const replica of activeReplicas) {
+				if (replica.queueId && replica.queueName && replica.queueName !== 'podgres-wal-events') {
+					console.log(`[wal-ingest] sending to per-replica queue ${replica.queueName} (replica=${replica.replicaId})`);
+					await sendQueueMessage(env, replica.queueId, { ...msgBody, replicaId: replica.replicaId });
+				} else {
+						console.log(`[wal-ingest] fallback to shared queue for ${replica.replicaId} (queueId=${replica.queueId} queueName=${replica.queueName})`);
+						await env.WAL_EVENTS_QUEUE.send({
+							...msgBody,
+							replicaId: replica.replicaId,
+						});
+					}
+				}
+			}
 			console.log(`[wal-ingest] queue send OK`);
 
 			const commitLsn = parsed.payload?.commitLsn || '';
@@ -123,11 +165,6 @@ async function handleWALIngest(request: Request, env: Env): Promise<Response> {
 		console.log(`[wal-ingest] connection closed for ${clientId}`);
 	});
 
-	// Return 101 immediately so wal-agent's WebSocket handshake completes.
-	// Auth check runs async — if it fails, close the socket after the fact.
-	// Also check that the token matches the API key for this database (the
-	// Bearer token the wal-agent sends IS the database API key, so we just
-	// need to verify the DO agrees this clientId exists).
 	(async () => {
 		try {
 			const { stub } = await getSandboxStub(env, clientId);
@@ -190,17 +227,80 @@ export default {
 		}
 		return app.fetch(request, env);
 	},
+	/**
+	 * Cloudflare Queue push consumer — handles both per-replica and shared queues.
+	 *
+	 * DISPATCH:
+	 *   Per-replica queues (wal-*): Messages routed directly to the target replica DO
+	 *     via getSandboxStub(replicaId). DDL -> /wal-ddl, Transaction -> /wal-replay.
+	 *     Shared queue fallback replicas are skipped here (handled by shared queue).
+	 *
+	 *   Shared queue (WAL_EVENTS_QUEUE): Processes messages in LSN order for legacy
+	 *     replicas. For each replica, checks appliedLsn >= commitLsn for idempotency,
+	 *     then forwards to the replica DO. Skips replicas with per-replica queues
+	 *     (already handled by the push consumer path above).
+	 *
+	 * DDL LOOP PREVENTION:
+	 *   handleQuery() sends DDL directly to per-replica queues. The per-replica
+	 *     queue handler above routes them. The shared queue handler filters to
+	 *     legacy-only replicas (no queueId/queueName). This ensures no double-delivery.
+	 *
+	 * @param batch - MessageBatch from CF Queues (possibly containing 100 messages)
+	 * @param env - Worker environment bindings
+	 */
 	async queue(batch: MessageBatch, env: Env) {
+		const queueName = batch.queue;
+		const isPerReplica = queueName?.startsWith('wal-');
+
+		if (isPerReplica) {
+			for (const msg of batch.messages) {
+				const body = msg.body as any;
+				const targetId = body.replicaId || body.clientId;
+				if (!targetId) {
+					msg.ack();
+					continue;
+				}
+				try {
+					const { stub } = await getSandboxStub(env, targetId);
+					if (body.type === 'ddl' && body.payload?.sql) {
+						const res = await stub.fetch('http://do/wal-ddl', {
+							method: 'POST',
+							body: JSON.stringify({ sql: body.payload.sql }),
+						});
+						if (res.ok) msg.ack(); else msg.retry({ delaySeconds: 5 });
+					} else if (body.type === 'transaction' && body.payload?.events?.length) {
+						const res = await stub.fetch('http://do/wal-replay', {
+							method: 'POST',
+							body: JSON.stringify({ commitLsn: body.payload.commitLsn, events: body.payload.events }),
+						});
+						if (res.ok) msg.ack(); else msg.retry({ delaySeconds: 5 });
+					} else {
+						msg.ack();
+					}
+				} catch (err: any) {
+					console.error(`[per-replica-queue] error: ${err.message}`);
+					msg.retry({ delaySeconds: 5 });
+				}
+			}
+			return;
+		}
+
 		const db = createDb(env.DB);
 
-		for (const msg of batch.messages) {
+		const sorted = [...batch.messages].sort((a: any, b: any) => {
+			const aBody = a.body as any;
+			const bBody = b.body as any;
+			const aLsn = aBody?.payload?.commitLsn || '0/0';
+			const bLsn = bBody?.payload?.commitLsn || '0/0';
+			return compareLsn(aLsn, bLsn);
+		});
+
+		for (const msg of sorted) {
 			const body = msg.body as any;
-			// WAL events from wal-agent
 			if (body && body.type === 'transaction' && body.payload) {
 				const { clientId, payload } = body;
 				const { commitLsn, events } = payload;
 				try {
-					// Find all active replicas for this primary
 					const replicaRows = await db.select().from(replicas)
 						.where(and(eq(replicas.clientId, clientId), eq(replicas.status, 'active')));
 
@@ -212,20 +312,21 @@ export default {
 
 					let retryNeeded = false;
 					for (const replica of replicaRows) {
+						if (replica.queueId && replica.queueName && replica.queueName !== 'podgres-wal-events') {
+							continue;
+						}
+
 						try {
-							// Check replica's current LSN
 							const stateRow = await db.select().from(replicaState)
 								.where(eq(replicaState.replicaId, replica.replicaId))
 								.limit(1);
 
 							const appliedLsn = stateRow[0]?.appliedLsn || '0/0';
 
-							// Skip if replica already applied a later LSN (strict > allows same-LSN chunk reprocessing)
-							if (compareLsn(appliedLsn, commitLsn) > 0) {
+							if (compareLsn(appliedLsn, commitLsn) >= 0) {
 								continue;
 							}
 
-							// Route to replica DO — auto-create is handled inside handleWalReplay
 							const ns = getSandboxNamespace(env, replica.tier);
 							const stub = ns.get(ns.idFromName(replica.replicaId)) as any;
 							const res = await stub.fetch('http://do/wal-replay', {
@@ -270,7 +371,6 @@ export default {
 				continue;
 			}
 
-			// DDL events from primary — forward to replicas
 			if (body && body.type === 'ddl' && body.payload) {
 				const { clientId } = body;
 				const { sql } = body.payload;
@@ -278,14 +378,17 @@ export default {
 					const replicaRows = await db.select().from(replicas)
 						.where(and(eq(replicas.clientId, clientId), eq(replicas.status, 'active')));
 
-					if (replicaRows.length === 0) {
-						console.log(`[wal-queue] ddl clientId=${clientId} replicas=0 (no replicas, ack)`);
+					const legacyReplicas = replicaRows.filter(
+						r => !(r.queueId && r.queueName && r.queueName !== 'podgres-wal-events')
+					);
+
+					if (legacyReplicas.length === 0) {
 						msg.ack();
 						continue;
 					}
 
 					let retryNeeded = false;
-					for (const replica of replicaRows) {
+					for (const replica of legacyReplicas) {
 						try {
 							const ns = getSandboxNamespace(env, replica.tier);
 							const stub = ns.get(ns.idFromName(replica.replicaId)) as any;
@@ -294,15 +397,13 @@ export default {
 								headers: { 'Content-Type': 'application/json' },
 								body: JSON.stringify({ sql }),
 							});
-							if (res.ok) {
-								console.log(`[wal-queue] ddl applied replica=${replica.replicaId} sql=${sql.substring(0, 100)}`);
-							} else {
+							if (!res.ok) {
 								const errText = await res.text();
-								console.error(`[wal-queue] ddl failed replica=${replica.replicaId}: ${res.status} ${errText}`);
+								console.error(`[wal-queue] ddl failed legacy replica=${replica.replicaId}: ${res.status} ${errText}`);
 								retryNeeded = true;
 							}
 						} catch (replicaErr: any) {
-							console.error(`[wal-queue] ddl replica ${replica.replicaId} error: ${replicaErr.message}`);
+							console.error(`[wal-queue] ddl legacy replica ${replica.replicaId} error: ${replicaErr.message}`);
 							retryNeeded = true;
 						}
 					}
@@ -318,7 +419,6 @@ export default {
 				continue;
 			}
 
-			// Legacy pg-stat refresh queue
 			const { clientId, db: dbName }: { clientId: string; db: string } = body;
 			try {
 				const { stub } = await getSandboxStub(env, clientId);

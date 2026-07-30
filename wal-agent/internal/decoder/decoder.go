@@ -11,16 +11,18 @@ import (
 type ChangeType string
 
 const (
-	Insert ChangeType = "INSERT"
-	Update ChangeType = "UPDATE"
-	Delete ChangeType = "DELETE"
+	Insert  ChangeType = "INSERT"
+	Update  ChangeType = "UPDATE"
+	Delete  ChangeType = "DELETE"
+	Truncate ChangeType = "TRUNCATE"
 )
 
 // Column holds a decoded column value from pgoutput text format.
 type Column struct {
-	Name  string      `json:"name"`
-	Type  string      `json:"type"`
-	Value interface{} `json:"value"`
+	Name      string      `json:"name"`
+	Type      string      `json:"type"`
+	Value     interface{} `json:"value"`
+	Unchanged bool        `json:"unchanged,omitempty"` // true if pgoutput sent 'u' (unchanged TOAST)
 }
 
 // Event is a single row-level change.
@@ -172,6 +174,18 @@ func (p *Parser) HandleMessage(data []byte, state *State) (*Transaction, error) 
 			}
 			event.NewRow = newRow
 		}
+		// Fill unchanged TOAST columns in oldKey from newRow values
+		for i := range event.OldKey {
+			if event.OldKey[i].Unchanged {
+				for _, nc := range event.NewRow {
+					if nc.Name == event.OldKey[i].Name {
+						event.OldKey[i].Value = nc.Value
+						event.OldKey[i].Unchanged = false
+						break
+					}
+				}
+			}
+		}
 		state.Events = append(state.Events, event)
 
 	case *pglogrepl.DeleteMessage:
@@ -189,6 +203,19 @@ func (p *Parser) HandleMessage(data []byte, state *State) (*Transaction, error) 
 			Op:     Delete,
 			OldKey: key,
 		})
+
+	case *pglogrepl.TruncateMessage:
+		for _, relID := range m.RelationIDs {
+			info := state.Relations[relID]
+			if info == nil {
+				return nil, fmt.Errorf("truncate: unknown relation OID %d", relID)
+			}
+			state.Events = append(state.Events, Event{
+				Schema: info.Namespace,
+				Table:  info.TableName,
+				Op:     Truncate,
+			})
+		}
 
 	case *pglogrepl.CommitMessage:
 		tx := Transaction{
@@ -224,8 +251,8 @@ func decodeTupleText(tuple *pglogrepl.TupleData, info *RelationInfo) ([]Column, 
 		case 't': // text value
 			cols = append(cols, Column{Name: colName, Value: string(col.Data)})
 		case 'u': // unchanged TOAST
-			// Skip unchanged TOAST values — they reference the old value
-			continue
+			// Include column with Unchanged=true; value must be filled from NewTuple elsewhere
+			cols = append(cols, Column{Name: colName, Value: nil, Unchanged: true})
 		default:
 			return nil, fmt.Errorf("unsupported tuple data type: %c", col.DataType)
 		}

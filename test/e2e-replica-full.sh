@@ -3,21 +3,42 @@
 # Podgres E2E Test — Starter Tier with Read Replica
 # =============================================================================
 # Tests: Full replication lifecycle — provision, DDL/DML replication,
-#        replicator sidecar verification, cold start, LSN checkpoint
+#        replicator sidecar verification, cold start, LSN checkpoint.
+#
+# SCENARIO: Provisions a starter-tier primary + one read replica, inserts data
+# on the primary, verifies it propagates to the replica via WAL streaming.
+# Tests cold-start: restores from pgBackRest + R2 archive, then replays WAL.
+# Validates replicator sidecar is active by checking the debug endpoint.
+#
+# ASSERTS: 27 test points (27 pass / 0 fail expected)
 # Tier: starter (1 replica allowed)
 # =============================================================================
 
 set -u
 BASE="https://podgres.lawalqozim.workers.dev"
 D1_NAME="podgres-meta"
-CLIENT_ID="e2e-replica-$(date +%s)"
+CLIENT_ID=""
 REGION="enam"
 PASS=0
 FAIL=0
 REPLICA_ID=""
+SKIP_CLEANUP=0
 
 pass() { ((PASS++)); echo "  ✓ $1"; }
 fail() { ((FAIL++)); echo "  ✗ $1"; }
+
+cleanup() {
+  [ "$SKIP_CLEANUP" -eq 1 ] && return
+  echo ""
+  echo "  Cleaning up..."
+  if [ -n "$REPLICA_ID" ] && [ -n "$CLIENT_ID" ]; then
+    curl -s -X DELETE "$BASE/v1/databases/$CLIENT_ID/replicas/$REPLICA_ID" > /dev/null 2>&1 && echo "  ✓ Replica deleted"
+  fi
+  if [ -n "$CLIENT_ID" ]; then
+    curl -s -X DELETE "$BASE/v1/databases/$CLIENT_ID" > /dev/null 2>&1 && echo "  ✓ Primary deleted"
+  fi
+}
+trap cleanup EXIT
 
 wait_active() {
   local id="$1" max="${2:-30}"
@@ -44,42 +65,84 @@ if m: print('pod_v1_' + m.group(1).replace('pod_v1_',''))
 seed_balance() {
   local cid="$1"
   local amount="${2:-100}"
+  local max_retries=3
+  local sql="INSERT OR REPLACE INTO podgres_balances (id, client_id, tier, balance_usd, total_deposited, free_hours_used, free_hours_reset_month, updated_at) VALUES ('bal_${cid}', '${cid}', 'starter', ${amount}, ${amount}, 0, strftime('%Y-%m', 'now'), unixepoch())"
   echo "  Seeding balance for $cid (\$$amount)..."
-  wrangler d1 execute "$D1_NAME" --command \
-    "INSERT OR REPLACE INTO podgres_balances (id, client_id, tier, balance_usd, total_deposited, free_hours_used, free_hours_reset_month, updated_at) VALUES ('bal_${cid}', '${cid}', 'starter', ${amount}, ${amount}, 0, strftime('%Y-%m', 'now'), unixepoch())" \
-    --remote 2>&1 | tail -1
+  for attempt in $(seq 1 $max_retries); do
+    [ $attempt -gt 1 ] && echo "  Retry $attempt..." && sleep 3
+    local out
+    out=$(timeout 120 wrangler d1 execute "$D1_NAME" --command "$sql" --remote 2>&1)
+    local rc=$?
+    if [ $rc -eq 124 ]; then
+      echo "  wrangler d1 execute timed out (120s)"
+    elif [ $rc -ne 0 ]; then
+      echo "  wrangler d1 execute failed (exit=$rc)"
+    else
+      echo "$out" | tail -1
+      return 0
+    fi
+  done
+  echo "  ERROR: All $max_retries attempts failed"
+  return 1
 }
+
+abort_if_depleted() {
+  local msg="$1"
+  if echo "$msg" | grep -qi "balance depleted"; then
+    echo "  ABORT: Billing balance depleted. Cannot continue."
+    cleanup
+    exit 1
+  fi
+}
+
+if [ $# -ge 1 ]; then
+  CLIENT_ID="$1"
+  SKIP_CLEANUP=1
+  echo "  Using existing database: $CLIENT_ID"
+else
+  CLIENT_ID="e2e-replica-$(date +%s)"
+fi
 
 echo "================================================"
 echo "  Podgres Replica E2E Test"
 echo "================================================"
 echo ""
 
-# ─── 1. PROVISION PRIMARY ──────────────────────────────────────────────────
-echo "STEP 1: Provision starter-tier primary ($CLIENT_ID)"
-curl -s -X POST "$BASE/v1/databases" \
-  -H "Content-Type: application/json" \
-  -d "{\"clientId\":\"$CLIENT_ID\",\"region\":\"$REGION\",\"tier\":\"starter\"}" > /dev/null
+API_KEY=""
 
-echo "  Waiting for primary to become active..."
-wait_active "$CLIENT_ID" 40
-STATUS=$(curl -s "$BASE/v1/databases/$CLIENT_ID" | python3 -c "import sys,json; print(json.load(sys.stdin).get('status','?'))" 2>/dev/null || echo "error")
-echo " status=$STATUS"
+if [ $# -ge 1 ]; then
+  # Using existing DB — skip provisioning and seeding
+  echo "STEP 1: Skipping provision (using existing $CLIENT_ID)"
+  API_KEY=$(extract_key "$CLIENT_ID")
+  echo "  API Key: ${API_KEY:0:20}..."
+  pass "Using existing database"
+else
+  # ─── 1. PROVISION PRIMARY ──────────────────────────────────────────────────
+  echo "STEP 1: Provision starter-tier primary ($CLIENT_ID)"
+  curl -s -X POST "$BASE/v1/databases" \
+    -H "Content-Type: application/json" \
+    -d "{\"clientId\":\"$CLIENT_ID\",\"region\":\"$REGION\",\"tier\":\"starter\"}" > /dev/null
 
-if [ "$STATUS" != "active" ]; then
-  echo "  FATAL: Primary did not provision"
-  exit 1
+  echo "  Waiting for primary to become active..."
+  wait_active "$CLIENT_ID" 40
+  D1STATUS=$(curl -s "$BASE/v1/databases/$CLIENT_ID" | python3 -c "import sys,json; print(json.load(sys.stdin).get('status','?'))" 2>/dev/null || echo "error")
+  echo " status=$D1STATUS"
+
+  if [ "$D1STATUS" != "active" ]; then
+    echo "  FATAL: Primary did not provision"
+    exit 1
+  fi
+  pass "Primary provisioned"
+
+  API_KEY=$(extract_key "$CLIENT_ID")
+  echo "  API Key: ${API_KEY:0:20}..."
+
+  # ─── 1b. SEED BALANCE ─────────────────────────────────────────────────────
+  echo ""
+  echo "  Seeding billing balance for primary..."
+  seed_balance "$CLIENT_ID" 100 || { fail "Balance seed failed"; exit 1; }
+  pass "Balance seeded"
 fi
-pass "Primary provisioned"
-
-API_KEY=$(extract_key "$CLIENT_ID")
-echo "  API Key: ${API_KEY:0:20}..."
-
-# ─── 1b. SEED BALANCE ─────────────────────────────────────────────────────
-echo ""
-echo "  Seeding billing balance for primary..."
-seed_balance "$CLIENT_ID" 100
-pass "Balance seeded"
 
 query() {
   curl -s -X POST "$BASE/v1/databases/$CLIENT_ID/query" \
@@ -89,10 +152,30 @@ query() {
 }
 
 replica_query() {
-  curl -s -X POST "$BASE/v1/databases/$CLIENT_ID/replicas/$REPLICA_ID/query" \
+  local result
+  result=$(curl -s -X POST "$BASE/v1/databases/$CLIENT_ID/replicas/$REPLICA_ID/query" \
     -H "Content-Type: application/json" \
     -H "Authorization: Bearer $API_KEY" \
-    -d "{\"sql\":\"$1\"}"
+    -d "{\"sql\":\"$1\"}")
+  abort_if_depleted "$result"
+  echo "$result"
+}
+
+# Retry a replica query up to 5x (10s total) until value matches expected
+wait_replica_sql() {
+  local sql="$1" expected="$2" field="${3:-}" max="${4:-5}"
+  for i in $(seq 1 $max); do
+    local res val
+    res=$(replica_query "$sql")
+    if [ -n "$field" ]; then
+      val=$(echo "$res" | python3 -c "import sys,json; print(json.load(sys.stdin).get('rows',[{}])[0].get('$field',''))" 2>/dev/null)
+    else
+      val="$res"
+    fi
+    [ "$val" = "$expected" ] && return 0
+    sleep 2
+  done
+  return 1
 }
 
 # ─── 1c. CHECK WAL AGENT STATUS ───────────────────────────────────────────
@@ -209,32 +292,23 @@ echo "────────────────────────�
 echo "  INSERT new user on primary"
 query "INSERT INTO users (name, email, role) VALUES ('Diana', 'diana@test.com', 'moderator')" > /dev/null
 pass "INSERT Diana"
-sleep 8
 
 echo "  Check INSERT on replica"
-RES=$(replica_query "SELECT count(*) as c FROM users")
-RCOUNT=$(echo "$RES" | python3 -c "import sys,json; print(json.load(sys.stdin).get('rows',[{}])[0].get('c','error'))" 2>/dev/null)
-if [ "$RCOUNT" = "4" ]; then pass "INSERT replicated (4 users)"; else fail "INSERT not replicated expected=4 got=$RCOUNT"; fi
+if wait_replica_sql "SELECT count(*) as c FROM users" "4" "c"; then pass "INSERT replicated (4 users)"; else fail "INSERT not replicated"; fi
 
 echo "  UPDATE on primary"
 query "UPDATE users SET role = 'superadmin' WHERE name = 'Alice'" > /dev/null
 pass "UPDATE Alice to superadmin"
-sleep 8
 
 echo "  Check UPDATE on replica"
-RES=$(replica_query "SELECT role FROM users WHERE name = 'Alice'")
-ROLE=$(echo "$RES" | python3 -c "import sys,json; print(json.load(sys.stdin).get('rows',[{}])[0].get('role','error'))" 2>/dev/null)
-if [ "$ROLE" = "superadmin" ]; then pass "UPDATE replicated"; else fail "UPDATE not replicated expected=superadmin got=$ROLE"; fi
+if wait_replica_sql "SELECT role FROM users WHERE name = 'Alice'" "superadmin" "role"; then pass "UPDATE replicated"; else fail "UPDATE not replicated"; fi
 
 echo "  DELETE on primary"
 query "DELETE FROM users WHERE name = 'Charlie'" > /dev/null
 pass "DELETE Charlie"
-sleep 8
 
 echo "  Check DELETE on replica"
-RES=$(replica_query "SELECT count(*) as c FROM users")
-RCOUNT=$(echo "$RES" | python3 -c "import sys,json; print(json.load(sys.stdin).get('rows',[{}])[0].get('c','error'))" 2>/dev/null)
-if [ "$RCOUNT" = "3" ]; then pass "DELETE replicated (3 users)"; else fail "DELETE not replicated expected=3 got=$RCOUNT"; fi
+if wait_replica_sql "SELECT count(*) as c FROM users" "3" "c"; then pass "DELETE replicated (3 users)"; else fail "DELETE not replicated"; fi
 
 # ─── 6. DDL REPLICATION ────────────────────────────────────────────────────
 echo ""
@@ -245,27 +319,19 @@ echo "────────────────────────�
 echo "  CREATE TABLE posts on primary"
 query "CREATE TABLE posts (id SERIAL PRIMARY KEY, user_id INT REFERENCES users(id), title TEXT, body TEXT)" > /dev/null
 pass "CREATE TABLE posts"
-sleep 5
 
 echo "  Check table exists on replica"
-RES=$(replica_query "SELECT count(*) as c FROM posts")
-EXISTS=$(echo "$RES" | python3 -c "import sys,json; print(json.load(sys.stdin).get('rows',[{}])[0].get('c','error'))" 2>/dev/null)
-if [ "$EXISTS" = "0" ]; then pass "DDL replicated (posts table exists)"; else fail "DDL not replicated or table has data unexpected=$EXISTS"; fi
+if wait_replica_sql "SELECT count(*) as c FROM posts" "0" "c"; then pass "DDL replicated (posts table exists)"; else fail "DDL not replicated"; fi
 
 echo "  INSERT + replicate to new table"
 query "INSERT INTO posts (user_id, title, body) VALUES (1, 'Hello World', 'First post')" > /dev/null
 query "INSERT INTO posts (user_id, title, body) VALUES (2, 'Test Post', 'Testing replication')" > /dev/null
-sleep 8
 
 echo "  Check posts on replica"
-RES=$(replica_query "SELECT count(*) as c FROM posts")
-PCOUNT=$(echo "$RES" | python3 -c "import sys,json; print(json.load(sys.stdin).get('rows',[{}])[0].get('c','error'))" 2>/dev/null)
-if [ "$PCOUNT" = "2" ]; then pass "Posts replicated (2)"; else fail "Posts expected=2 got=$PCOUNT"; fi
+if wait_replica_sql "SELECT count(*) as c FROM posts" "2" "c"; then pass "Posts replicated (2)"; else fail "Posts not replicated"; fi
 
 echo "  JOIN query on replica"
-RES=$(replica_query "SELECT u.name, p.title FROM users u JOIN posts p ON p.user_id = u.id ORDER BY u.id")
-JOIN_COUNT=$(echo "$RES" | python3 -c "import sys,json; print(json.load(sys.stdin).get('rowCount',0))" 2>/dev/null)
-if [ "$JOIN_COUNT" = "2" ]; then pass "JOIN works on replica"; else fail "JOIN expected=2 got=$JOIN_COUNT"; fi
+if wait_replica_sql "SELECT count(*) as c FROM (SELECT 1 FROM users u JOIN posts p ON p.user_id = u.id) t" "2" "c"; then pass "JOIN works on replica"; else fail "JOIN not replicated"; fi
 
 # ─── 7. REPLICA DIRECT QUERIES ─────────────────────────────────────────────
 echo ""
@@ -274,9 +340,7 @@ echo "  STEP 7: Replica Direct Operations"
 echo "────────────────────────────────────────────────"
 
 echo "  SELECT on replica"
-RES=$(replica_query "SELECT name, email FROM users WHERE role = 'user' ORDER BY name")
-USER_COUNT=$(echo "$RES" | python3 -c "import sys,json; print(json.load(sys.stdin).get('rowCount',0))" 2>/dev/null)
-if [ "$USER_COUNT" = "1" ]; then pass "SELECT on replica (1 user)"; else fail "SELECT expected=1 got=$USER_COUNT"; fi
+if wait_replica_sql "SELECT count(*) as c FROM users WHERE role = 'user'" "1" "c"; then pass "SELECT on replica (1 user)"; else fail "SELECT not replicated"; fi
 
 # ─── 8. REPLICA STATUS / LSN ──────────────────────────────────────────────
 echo ""
@@ -324,7 +388,6 @@ echo "────────────────────────�
 echo "  INSERT 500 rows"
 query "INSERT INTO users (name, email, role) SELECT 'user_' || g, 'user_' || g || '@test.com', 'bulk' FROM generate_series(1, 500) AS g" > /dev/null
 pass "INSERT 500 users"
-sleep 20
 
 echo "  Verify primary count"
 RES=$(query "SELECT count(*) as c FROM users")
@@ -332,8 +395,12 @@ PCOUNT=$(echo "$RES" | python3 -c "import sys,json; print(json.load(sys.stdin)['
 echo "  Primary: $PCOUNT users"
 
 echo "  Verify replica count"
-RES=$(replica_query "SELECT count(*) as c FROM users")
-RCOUNT=$(echo "$RES" | python3 -c "import sys,json; print(json.load(sys.stdin).get('rows',[{}])[0].get('c','error'))" 2>/dev/null || echo "error")
+for i in $(seq 1 5); do
+  RES=$(replica_query "SELECT count(*) as c FROM users")
+  RCOUNT=$(echo "$RES" | python3 -c "import sys,json; print(json.load(sys.stdin).get('rows',[{}])[0].get('c','error'))" 2>/dev/null || echo "error")
+  [ "$RCOUNT" = "$PCOUNT" ] && break
+  sleep 2
+done
 echo "  Replica: $RCOUNT users"
 
 if [ "$PCOUNT" = "error" ] || [ "$RCOUNT" = "error" ]; then
