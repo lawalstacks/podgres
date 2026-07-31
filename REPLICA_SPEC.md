@@ -486,6 +486,10 @@ Manual promotion only in Phase 1. After stability is proven, add health-check-ba
 
 ## 13. Query Routing on Worker
 
+> **Implementation spec**: see [`WS_ROUTING_SPEC.md`](./WS_ROUTING_SPEC.md) — the
+> Router DO (PG-protocol-aware WebSocket proxy), modes, session/transaction pinning,
+> multi-replica selection, and the phased rollout plan.
+
 ### 13.1 Classification Rules
 
 ```typescript
