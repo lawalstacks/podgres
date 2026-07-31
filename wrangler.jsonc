@@ -70,12 +70,16 @@
 				"name": "PODGRES_SANDBOX_BUSINESS",
 				"class_name": "PodgresSandboxBusiness",
 			},
-			{
-				"name": "PODGRES_SANDBOX_ENTERPRISE",
-				"class_name": "PodgresSandboxEnterprise",
-			},
-		],
-	},
+		{
+			"name": "PODGRES_SANDBOX_ENTERPRISE",
+			"class_name": "PodgresSandboxEnterprise",
+		},
+		{
+			"name": "PODGRES_ROUTER",
+			"class_name": "PodgresRouterDO",
+		},
+	],
+},
 	"migrations": [
 		{
 			"tag": "v1-init",
@@ -92,6 +96,12 @@
 				"PodgresSandboxPro",
 				"PodgresSandboxBusiness",
 				"PodgresSandboxEnterprise"
+			],
+		},
+		{
+			"tag": "v3-router",
+			"new_sqlite_classes": [
+				"PodgresRouterDO"
 			],
 		},
 	],
@@ -126,6 +136,7 @@
 		"SANDBOX_PORT_TIMEOUT_MS": "180000",
 		"SANDBOX_TRANSPORT": "rpc",
 		"ADMIN_TOKEN": "podgres-admin-debug-2026",
+		"ROUTER_ENABLED": "true",
 	},
 	"queues": {
 		"producers": [

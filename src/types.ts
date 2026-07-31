@@ -14,6 +14,7 @@ export interface Env {
 	PODGRES_SANDBOX_PRO: DurableObjectNamespace;
 	PODGRES_SANDBOX_BUSINESS: DurableObjectNamespace;
 	PODGRES_SANDBOX_ENTERPRISE: DurableObjectNamespace;
+	PODGRES_ROUTER: DurableObjectNamespace;
 	CF_ACCOUNT_ID: string;
 	WORKER_URL?: string;
 	CLOUDFLARE_API_TOKEN: string;
@@ -24,6 +25,7 @@ export interface Env {
 	PG_STAT_QUEUE: Queue;
 	WAL_EVENTS_QUEUE: Queue;
 	ADMIN_TOKEN?: string;
+	ROUTER_ENABLED?: string;
 }
 
 export type Region = 'weur' | 'enam' | 'apac' | 'oc' | 'afr' | 'me' | 'sam';

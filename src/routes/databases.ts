@@ -209,17 +209,37 @@ app.get('/databases/:clientId/ws', async (c) => {
 		if (row.length === 0) return c.json({ error: 'Not found' }, 404);
 		if (row[0].status !== 'active') return c.json({ error: `Database is ${row[0].status}` }, 400);
 
+		const upgradeHeader = c.req.header('Upgrade');
+		if (upgradeHeader !== 'websocket') return c.text('expected websocket', 426);
+
 		const ns = getSandboxNamespace(c.env, row[0].tier || 'free') as any;
 		const stub = ns.get(ns.idFromName(clientId));
-
-		// 1. Validate auth + ensure bridge is running
 		const authHeaders: Record<string, string> = {};
 		const auth = c.req.header('Authorization');
 		if (auth) authHeaders['Authorization'] = auth;
+
+		// 1. Route through the query Router DO (WS_ROUTING_SPEC.md Phase 0).
+		//    The Router DO authenticates, parses the startup message, and relays
+		//    to the primary. Any establishment error falls back to the direct
+		//    tunnel below so behavior stays byte-identical to today.
+		//    Gated by ROUTER_ENABLED (default off) while the router is being debugged.
+		if (c.env.ROUTER_ENABLED === 'true') {
+			try {
+				const routerNs = c.env.PODGRES_ROUTER;
+				const routerStub = routerNs.get(routerNs.idFromName(clientId));
+				const routerResp = await routerStub.fetch(c.req.raw as any);
+				if (routerResp.status === 101) return routerResp;
+				console.warn(`[ws-router] router errored for ${clientId} (status=${routerResp.status}), falling back to direct tunnel`);
+			} catch (routerErr: any) {
+				console.error(`[ws-router] router unavailable for ${clientId}, falling back to direct tunnel: ${routerErr.message}`);
+			}
+		}
+
+		// 2. Direct tunnel (today's behavior)
 		const prepResp = await stub.fetch('http://do/prepare-ws', { headers: authHeaders });
 		if (!prepResp.ok) return prepResp as any;
 
-		// 2. Call wsConnect through getSandbox() proxy (required by SDK)
+		// 3. Call wsConnect through getSandbox() proxy (required by SDK)
 		const sandbox = getSandbox(ns, clientId);
 		return sandbox.wsConnect(c.req.raw, 5434) as unknown as Response;
 	} catch (err: any) {

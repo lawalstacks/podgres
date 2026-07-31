@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import type { Env } from './types';
 import type { MessageBatch } from '@cloudflare/workers-types';
 import { PodgresDO } from './do/PodgresDO';
+import { PodgresRouterDO } from './do/PodgresRouterDO';
 import {
 	PodgresSandboxBase,
 	PodgresSandboxFree,
@@ -41,6 +42,7 @@ function compareLsn(a: string, b: string): number {
 
 export {
 	PodgresDO,
+	PodgresRouterDO,
 	PodgresSandboxBase as PodgresSandbox,
 	PodgresSandboxBase,
 	PodgresSandboxFree,
