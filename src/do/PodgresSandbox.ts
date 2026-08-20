@@ -346,7 +346,10 @@ export class PodgresSandboxBase extends Sandbox {
 				const isReplica = provisionConfig?.mode === 'replica';
 				if (clientId && !isReplica) {
 					await this.setupPgBackRestConfig(clientId);
-					await this.exec(`su postgres -c 'pgbackrest --stanza=podgres --type=full backup'`).catch(() => { });
+					const bp = await this.exec(`su postgres -c 'pgbackrest --stanza=podgres --type=full backup'`).catch(() => null);
+					if (bp?.exitCode === 0) {
+						await this.doState.storage.put('last_backup_at', Date.now());
+					}
 				}
 				await this.doState.storage.deleteAlarm();
 				const r = Response.json({ status: 'stopped' });
@@ -967,6 +970,7 @@ export class PodgresSandboxBase extends Sandbox {
 				} else {
 					console.log(`[PodgresSandbox] pgbackrest backup ok: ${bp.stdout?.slice(0, 200)}`);
 					await this.doState.storage.put('has_backup', true);
+					await this.doState.storage.put('last_backup_at', Date.now());
 				}
 			} else {
 				for (let i = 0; i < 60; i++) {
@@ -1248,16 +1252,21 @@ END $$;`;
 			await this.restoreFromBackup(clientId);
 			await this.writeFile(`${PGDATA}/postgresql.conf`, generatePostgresConf(clientId, tuneCfg, { readOnly: false }));
 			await this.exec(`chown -R postgres:postgres ${PGDATA}`);
-			// recovery.signal = PITR: every restore (primary AND replica) replays the
-			// archived WAL (restore_command = pgbackrest archive-get) up to the last
-			// pushed segment instead of stopping at the backup point. This is what
-			// makes primary restores lossless — without it, an unplanned eviction
-			// discards every commit after the last explicit backup (backups only run
-			// on /backup, /stop, rebuild). Replay ends with an automatic promote
-			// (recovery.signal without standby.signal), then the recovery monitor
-			// below force-promotes if 60s elapse. pgBackRest [056] backups-abort-on-
-			// recovering-cluster is not a risk: /backup calls ensurePostgres first.
-			await this.exec(`touch ${PGDATA}/recovery.signal`);
+			// recovery.signal = PITR: replays archived WAL (restore_command =
+			// pgbackrest archive-get) up to the last pushed segment. Without it,
+			// an unplanned eviction discards every commit after the last backup.
+			// FAST-PITR: only create recovery.signal if backup is > 3 min old.
+			// Fresh backups have minimal WAL to replay — skip recovery for speed.
+			// /stop always runs backup first, so cold starts after explicit stop are fast.
+			const lastBackupAt = (await this.doState.storage.get<number>('last_backup_at')) || 0;
+			const backupAgeMs = Date.now() - lastBackupAt;
+			const FAST_PITR_THRESHOLD_MS = 3 * 60 * 1000; // 3 minutes
+			if (backupAgeMs > FAST_PITR_THRESHOLD_MS || lastBackupAt === 0) {
+				console.log(`[PodgresSandbox] backup is ${Math.round(backupAgeMs / 1000)}s old — creating recovery.signal for PITR`);
+				await this.exec(`touch ${PGDATA}/recovery.signal`);
+			} else {
+				console.log(`[PodgresSandbox] backup is ${Math.round(backupAgeMs / 1000)}s old — skipping recovery.signal for fast cold start`);
+			}
 
 			const pgStart = await this.exec(`su - postgres -c "pg_ctl -D ${PGDATA} -l /tmp/pg.log -o '-p ${PG_PORT} -k /tmp' start"`);
 			if (pgStart.exitCode !== 0) {

@@ -1,6 +1,6 @@
 {
   "name": "@podgres/cli",
-  "version": "0.5.0",
+  "version": "0.5.2",
   "description": "Migration tool for Podgres databases — push, generate, and migrate over WebSocket",
   "type": "module",
   "main": "./dist/index.cjs",

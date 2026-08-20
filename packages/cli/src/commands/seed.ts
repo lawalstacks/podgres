@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { readFile, unlink } from 'node:fs/promises';
 import { execSync } from 'node:child_process';
+import { wakeDatabase } from '../lib/wake.js';
 import type { PodgresConfig } from '../lib/config.js';
 
 /**
@@ -227,6 +228,9 @@ export async function seed(config: PodgresConfig, opts: SeedOpts): Promise<SeedR
   console.log(`\x1b[36m[podgres]\x1b[0m Clearing any stuck local transaction...`);
   await localPool.query('ROLLBACK;').catch(() => {});
   await localPool.query('DISCARD ALL;').catch(() => {});
+
+  console.log(`\x1b[36m[podgres]\x1b[0m Waking cloud database...`);
+  await wakeDatabase(config.url!);
 
   console.log(`\x1b[36m[podgres]\x1b[0m Connecting to cloud via WebSocket...`);
   const { Pool: CloudPool } = await import('@podgres/pg');

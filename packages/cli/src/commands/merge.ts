@@ -7,6 +7,7 @@ import { introspectSchema } from '../lib/introspect.js';
 import { diffSchema, hasDestructiveChanges } from '../lib/diff.js';
 import { generateMigration } from '../lib/sql-gen.js';
 import { detectExtensions } from '../lib/extensions.js';
+import { wakeDatabase } from '../lib/wake.js';
 
 /**
  * Merge Command — Schema Diff & Migration
@@ -88,6 +89,9 @@ export async function merge(config: PodgresConfig, opts: MergeOpts): Promise<Mer
   try {
     console.log(`\x1b[36m[podgres]\x1b[0m Introspecting source "${source}"...`);
     const sourceSchema = await introspectSchema(sourcePool as any);
+
+    console.log(`\x1b[36m[podgres]\x1b[0m Waking cloud database...`);
+    await wakeDatabase(config.url!);
 
     console.log(`\x1b[36m[podgres]\x1b[0m Introspecting target "${target}"...`);
     const targetSchema = await introspectCloudSchema(targetUrl);

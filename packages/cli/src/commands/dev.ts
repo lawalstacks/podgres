@@ -6,6 +6,7 @@ import { PGlite } from '@electric-sql/pglite';
 import { fromNodeSocket } from 'pg-gateway/node';
 import type { PodgresConfig } from '../lib/config.js';
 import { loadExtensions } from '../lib/extensions.js';
+import { wakeDatabase } from '../lib/wake.js';
 
 /**
  * Dev Command — Local Development Server
@@ -120,6 +121,9 @@ async function startBranch(
 	const workerUrl = resolveWorkerUrl(config);
 
 	console.log(`\x1b[36m[podgres]\x1b[0m Connecting to ${workerUrl}...`);
+
+	// Wake cold worker before branch operations
+	await wakeDatabase(config.url!);
 
 	// Call Worker API
 	const url = `${workerUrl}/v1/databases/${config.databaseId}/branches`;

@@ -11299,6 +11299,7 @@ async function startBranch(config2, name2, maskStr, reuse) {
   const mask = maskStr ? parseMask(maskStr) : void 0;
   const workerUrl = resolveWorkerUrl(config2);
   console.log(`\x1B[36m[podgres]\x1B[0m Connecting to ${workerUrl}...`);
+  await wakeDatabase(config2.url);
   const url = `${workerUrl}/v1/databases/${config2.databaseId}/branches`;
   const headers = { "Content-Type": "application/json" };
   if (config2.apiKey) headers["Authorization"] = `Bearer ${config2.apiKey}`;
@@ -12201,6 +12202,8 @@ async function merge(config2, opts) {
   try {
     console.log(`\x1B[36m[podgres]\x1B[0m Introspecting source "${source}"...`);
     const sourceSchema = await introspectSchema(sourcePool);
+    console.log(`\x1B[36m[podgres]\x1B[0m Waking cloud database...`);
+    await wakeDatabase(config2.url);
     console.log(`\x1B[36m[podgres]\x1B[0m Introspecting target "${target}"...`);
     const targetSchema = await introspectCloudSchema(targetUrl);
     console.log(`\x1B[36m[podgres]\x1B[0m Diffing schemas...`);
@@ -12704,6 +12707,8 @@ async function seed(config2, opts) {
   });
   await localPool.query("DISCARD ALL;").catch(() => {
   });
+  console.log(`\x1B[36m[podgres]\x1B[0m Waking cloud database...`);
+  await wakeDatabase(config2.url);
   console.log(`\x1B[36m[podgres]\x1B[0m Connecting to cloud via WebSocket...`);
   const { Pool: CloudPool } = await import("@podgres/pg");
   const cloudPool = new CloudPool({
