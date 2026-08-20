@@ -147,18 +147,32 @@
 			{
 				"queue": "podgres-wal-events",
 				"binding": "WAL_EVENTS_QUEUE"
+			},
+			{
+				"queue": "podgres-wal-dlq",
+				"binding": "WAL_DLQ"
 			}
 		],
 		"consumers": [
 			{
 				"queue": "podgres-pg-stat-refresh",
 				"max_batch_size": 10,
-				"max_batch_timeout": 5
+				"max_batch_timeout": 5,
+				"max_retries": 100,
+				"dead_letter_queue": "podgres-wal-dlq"
 			},
 			{
 				"queue": "podgres-wal-events",
 				"max_batch_size": 100,
-				"max_batch_timeout": 0
+				"max_batch_timeout": 0,
+				"max_retries": 100,
+				"dead_letter_queue": "podgres-wal-dlq"
+			},
+			{
+				"queue": "podgres-wal-dlq",
+				"max_batch_size": 100,
+				"max_batch_timeout": 0,
+				"max_retries": 3
 			}
 		]
 	},

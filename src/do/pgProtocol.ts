@@ -78,6 +78,9 @@ export class StartupParser {
 	private total = 0;
 	private done = false;
 
+	/** Total bytes consumed from startup messages so far (for slicing later traffic). */
+	consumed = 0;
+
 	feed(chunk: Uint8Array): StartupParams | null {
 		if (this.done) return null;
 		this.chunks.push(chunk);
@@ -106,11 +109,16 @@ export class StartupParser {
 
 		if (parsed.protocol === PG_PROTOCOL_3) {
 			this.done = true;
+			this.consumed += parsed.length;
 			return parsed.params;
 		}
 
-		this.chunks = [];
-		this.total = 0;
+		// SSLRequest / CancelRequest — skip it but keep any trailing bytes in the
+		// same frame (e.g. a coalesced startup message) for the next feed.
+		this.consumed += parsed.length;
+		const leftover = buf.subarray(parsed.length);
+		this.chunks = leftover.length > 0 ? [leftover] : [];
+		this.total = leftover.length;
 		return null;
 	}
 }
@@ -176,6 +184,161 @@ export function detectMode(params: StartupParams): DetectedMode {
 	}
 
 	return { mode, minLsn };
+}
+
+/**
+ * Applies a `?mode=` URL override on top of startup-option detection.
+ * The override wins (WS_ROUTING_SPEC §4.3) — it is a convenience for clients
+ * that cannot set startup options.
+ */
+export function applyModeOverride(detected: DetectedMode, override: RouterMode | null | undefined): DetectedMode {
+	if (!override) return detected;
+	return { ...detected, mode: override };
+}
+
+/**
+ * Builds a PostgreSQL ErrorResponse message (`'E'` + Int32 length + fields).
+ * Used to reject a connection with a SQLSTATE (e.g. `57000`) when the router
+ * cannot satisfy the requested mode — the driver surfaces it as a connection
+ * error.
+ */
+export function encodePgError(code: string, message: string): Uint8Array {
+	const body: number[] = [];
+	const field = (type: string, value: string) => {
+		body.push(type.charCodeAt(0));
+		for (const ch of value) body.push(ch.charCodeAt(0));
+		body.push(0);
+	};
+	field('S', 'ERROR');
+	field('V', 'ERROR');
+	field('C', code);
+	field('M', message);
+	body.push(0);
+
+	const buf = new Uint8Array(1 + 4 + body.length);
+	buf[0] = 0x45;
+	new DataView(buf.buffer).setInt32(1, 4 + body.length);
+	buf.set(body, 5);
+	return buf;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Per-query inspection (post-startup client→server messages)
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface InspectedQuery {
+	sql: string;
+	kind: 'simple' | 'parse';
+}
+
+const PG_MAX_MESSAGE_LENGTH = 65535;
+
+/**
+ * Buffered decoder for PostgreSQL client→server messages that arrive after the
+ * startup message. Extracts the SQL text from Simple Query (`Q`) and Parse
+ * (`P`, extended protocol) messages so the router can observe queries without
+ * decoding binary parameters.
+ *
+ * Frame layout: `type byte | Int32 length | payload`.
+ *   - `Q`: payload is the SQL C-string (NUL-terminated).
+ *   - `P`: payload is `statement name C-string | query C-string | Int16 count
+ *          of parameter type OIDs` — only the query string is extracted.
+ *
+ * Defensive by design: if the stream ever looks malformed the inspector
+ * permanently disables itself and returns [] — the relay never depends on it.
+ * This guarantees the router degrades to a pure byte relay on any protocol
+ * mismatch instead of corrupting the stream.
+ */
+export class QueryInspector {
+	private buf: number[] = [];
+	private broken = false;
+
+	feed(chunk: Uint8Array): InspectedQuery[] {
+		if (this.broken) return [];
+		const out: InspectedQuery[] = [];
+		for (const b of chunk) this.buf.push(b);
+		while (this.buf.length >= 5) {
+			const type = this.buf[0];
+			const length =
+				(this.buf[1] << 24) | (this.buf[2] << 16) | (this.buf[3] << 8) | this.buf[4];
+			if (length <= 0 || length > PG_MAX_MESSAGE_LENGTH) {
+				this.disable();
+				return out;
+			}
+			// PG framing: the Int32 length includes the length field itself but
+			// NOT the leading type byte, so a typed message occupies 1 + length
+			// bytes on the wire (type(1) + length(4) + payload).
+			const total = 1 + length;
+			if (this.buf.length < total) break;
+			const payload = this.buf.slice(5, total);
+			this.buf.splice(0, total);
+			const q = this.decodeQuery(type, payload);
+			if (q) out.push(q);
+		}
+		// Terminate ('X') is a 1-byte message with no length field — consume a
+		// trailing one so it can't misalign the next frame's header.
+		if (this.buf.length === 1 && this.buf[0] === 0x58) {
+			this.buf = [];
+		}
+		return out;
+	}
+
+	private disable(): void {
+		this.broken = true;
+		this.buf = [];
+	}
+
+	private decodeQuery(type: number, payload: number[]): InspectedQuery | null {
+		try {
+			if (type === 0x51) {
+				// Simple Query ('Q'): SQL text, NUL-terminated.
+				let end = payload.length;
+				while (end > 0 && payload[end - 1] === 0) end--;
+				const sql = new TextDecoder().decode(Uint8Array.from(payload.slice(0, end)));
+				return sql ? { sql, kind: 'simple' } : null;
+			}
+			if (type === 0x50) {
+				// Parse ('P'): statement name C-string, query C-string, param types.
+				const stmtEnd = payload.indexOf(0, 0);
+				if (stmtEnd === -1) return null;
+				const off = stmtEnd + 1;
+				const queryEnd = payload.indexOf(0, off);
+				if (queryEnd === -1) return null;
+				const sql = new TextDecoder().decode(Uint8Array.from(payload.slice(off, queryEnd)));
+				return sql ? { sql, kind: 'parse' } : null;
+			}
+		} catch {
+			this.disable();
+		}
+		return null;
+	}
+}
+
+/** Encodes a PG wire message: `type byte | Int32 length | payload`. */
+export function encodePgMessage(type: string, payload: Uint8Array): Uint8Array {
+	const out = new Uint8Array(5 + payload.length);
+	out[0] = type.charCodeAt(0);
+	// PG length semantics: includes the 4-byte length field itself but not the
+	// type byte (so a message is 1 + length bytes on the wire).
+	new DataView(out.buffer).setInt32(1, 4 + payload.length);
+	out.set(payload, 5);
+	return out;
+}
+
+/** Encodes a Simple Query (`Q`) message for tests. */
+export function encodeSimpleQuery(sql: string): Uint8Array {
+	return encodePgMessage('Q', new TextEncoder().encode(sql + '\0'));
+}
+
+/** Encodes an extended-protocol Parse (`P`) message for tests. */
+export function encodeParseMessage(stmtName: string, sql: string): Uint8Array {
+	const name = new TextEncoder().encode(stmtName + '\0');
+	const query = new TextEncoder().encode(sql + '\0');
+	const body = new Uint8Array(name.length + query.length + 2);
+	body.set(name, 0);
+	body.set(query, name.length);
+	body.set([0, 0], name.length + query.length); // Int16 param type count = 0
+	return encodePgMessage('P', body);
 }
 
 /** Encodes a startup message for tests / leg replay. */

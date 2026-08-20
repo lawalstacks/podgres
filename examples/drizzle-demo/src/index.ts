@@ -3,7 +3,7 @@ import { Hono } from 'hono';
 import { logger } from 'hono/logger';
 import { cors } from 'hono/cors';
 import { serve } from '@hono/node-server';
-import { db, checkConnection } from './db/index';
+import { db, checkConnection, getModePool } from './db/index';
 import { users, posts } from './db/schema';
 import { eq } from 'drizzle-orm';
 
@@ -13,6 +13,33 @@ app.use('*', logger());
 app.use('*', cors());
 
 app.get('/', (c) => c.json({ status: 'ok' }));
+
+app.onError((err, c) => {
+  let e: any = err;
+  while (e && !e.code && e.cause) e = e.cause;
+  const code = e?.code;
+  return c.json({ error: e?.message ?? err.message, code }, code ? 400 : 500);
+});
+
+// Router mode test: connects with the mode's startup `options` and reports the
+// leg the router pinned it to. `SHOW default_transaction_read_only` returns 'on'
+// on the replica (ro), 'off' on the primary (wo/rw). Optional `sql` param runs a
+// statement through that mode's connection (e.g. to prove ro rejects writes).
+app.get('/mode-test', async (c) => {
+  const mode = c.req.query('mode') || 'rw';
+  const sqlText = c.req.query('sql');
+  const pool = getModePool(mode);
+  try {
+    if (sqlText) {
+      const res = await (pool as any).query(sqlText);
+      return c.json({ mode, ok: true, rowCount: res.rowCount, rows: res.rows });
+    }
+    const res = await (pool as any).query('SHOW default_transaction_read_only');
+    return c.json({ mode, leg: res.rows[0]?.default_transaction_read_only });
+  } catch (err: any) {
+    return c.json({ mode, error: err.message, code: err.code }, 502);
+  }
+});
 
 app.get('/users', async (c) => {
   const allUsers = await db.select().from(users);

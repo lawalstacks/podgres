@@ -5,7 +5,8 @@ import { TIERS } from '../types';
 import { classifyQuery, writeQueryMetric } from '../metrics';
 import { recordUsageDirect, getUsageSummary, recordComputeSession, canRunQuery, recordStorageUsage } from '../billing';
 import { createDb, eq, and, databases, replicas, replicaState } from '../../db';
-import { getSandboxNamespace, sendQueueMessage } from '../helpers';
+import { getSandboxNamespace } from '../helpers';
+import { sendDdlToReplicas } from '../replication';
 
 const WS_BRIDGE_PORT = 5434;
 
@@ -187,6 +188,41 @@ export class PodgresSandboxBase extends Sandbox {
 	 */
 	private replicaCache: Map<string, { queueId: string | null; queueName: string | null; tier: string }> = new Map();
 
+	/**
+	 * Fix A (WAL_AGENT_RELIABILITY_SPEC): single-instance guard for the wal-agent.
+	 * The fetch hook and provisioning both call startWALAgent concurrently; the old
+	 * read-then-act proc-id check could race and spawn TWO wal-agent processes fighting
+	 * over one replication slot (permanent 55006 loop, observed live 2026-08-01).
+	 * This in-flight promise dedups concurrent starts on the same DO instance, and the
+	 * `wal_agent_starting` storage marker (with staleness timeout) dedups across
+	 * DO instances/restarts during the spawn window.
+	 */
+	private walAgentStartInFlight: Promise<void> | null = null;
+	private static readonly WAL_AGENT_STARTING_STALE_MS = 120_000;
+
+	/**
+	 * Rebuild state machine (WAL_AGENT_RELIABILITY_SPEC Fix E hardening).
+	 *
+	 * The rebuild lifecycle is event-driven and owned by the replica DO itself,
+	 * never by the orchestrating request (which can be killed mid-flight and would
+	 * otherwise strand the D1 row in 'rebuilding' forever):
+	 *
+	 *   - `rebuild_state` DO-storage marker (survives eviction):
+	 *       'rebuilding' → set when /rebuild starts; a resurrected instance seeing
+	 *                       this marker knows the previous rebuild never finished.
+	 *       'ok'         → set after the rebuild completed AND the terminal D1
+	 *                       status write was attempted; a resurrected instance with
+	 *                       this marker + D1 row 'rebuilding' knows the terminal
+	 *                       write was lost and re-applies it.
+	 *   - Terminal D1 writes (status → 'active' | 'broken') happen inside
+	 *     handleRebuild — the only code that knows the real outcome.
+	 *   - Boot reconciliation (reconcileRebuildState) repairs rows the previous
+	 *     instance could not: mid-rebuild death → 'broken' (retryable), completed
+	 *     rebuild with lost write → 'active'.
+	 */
+	private static readonly REBUILD_STATE_KEY = 'rebuild_state';
+	private rebuildStateReconciled = false;
+
 	constructor(state: DurableObjectState, env: Env) {
 		super(state as any, env);
 		this.doState = state;
@@ -217,6 +253,11 @@ export class PodgresSandboxBase extends Sandbox {
 		const url = new URL(request.url);
 
 		try {
+			// Repair stale rebuild state left by a previous instance (event-driven —
+			// the next interaction with this DO is the heal trigger). Once per DO
+			// instance; idempotent. Never blocks the wal-agent/warm-start paths.
+			await this.reconcileRebuildState();
+
 			// Ensure WAL agent is running on primaries (survives DO cold starts)
 			if (!url.pathname.startsWith('/status') && !url.pathname.startsWith('/provision') && !url.pathname.startsWith('/stop') && !url.pathname.startsWith('/destroy') && !url.pathname.startsWith('/admin') && !url.pathname.startsWith('/health')) {
 				const config = await this.doState.storage.get<any>('provision_config');
@@ -259,10 +300,17 @@ export class PodgresSandboxBase extends Sandbox {
 
 			if (url.pathname === '/status') {
 				const info = await this.doState.storage.get<any>('provision_result');
-				if (info) return Response.json(info);
-				const config = await this.doState.storage.get<any>('provision_config');
-				if (config) return Response.json({ status: 'provisioning', clientId: config.clientId });
-				return Response.json({ status: 'unknown' });
+				const rebuildState = await this.doState.storage.get<string>(PodgresSandboxBase.REBUILD_STATE_KEY);
+				let base: any;
+				if (info) {
+					base = info;
+				} else {
+					const config = await this.doState.storage.get<any>('provision_config');
+					base = config ? { status: 'provisioning', clientId: config.clientId } : { status: 'unknown' };
+				}
+				// `rebuildInProgress` is the authoritative answer for rebuild re-claims:
+				// false means a 'rebuilding' D1 row is stale and can be re-claimed.
+				return Response.json({ ...base, rebuildInProgress: rebuildState === 'rebuilding' });
 			}
 
 			if (url.pathname === '/backup' && request.method === 'POST') {
@@ -271,6 +319,15 @@ export class PodgresSandboxBase extends Sandbox {
 				const isReplica = provisionConfig?.mode === 'replica';
 				if (!clientId || isReplica) {
 					return Response.json({ error: 'Backup only supported on primary databases' }, { status: 400 });
+				}
+				// pgBackRest refuses to back up a cluster still in recovery ([056] unable
+				// to find primary cluster). ensurePostgres waits out WAL replay / force-
+				// promotes so the backup always runs against a true primary.
+				try {
+					await this.ensurePostgres(clientId);
+				} catch (err: any) {
+					console.error(`[PodgresSandbox] backup ensurePostgres failed: ${err.message}`);
+					return Response.json({ error: `PG not ready for backup: ${err.message}` }, { status: 500 });
 				}
 				await this.setupPgBackRestConfig(clientId);
 				const bp = await this.exec(`su postgres -c 'pgbackrest --stanza=podgres --type=diff backup'`);
@@ -289,7 +346,7 @@ export class PodgresSandboxBase extends Sandbox {
 				const isReplica = provisionConfig?.mode === 'replica';
 				if (clientId && !isReplica) {
 					await this.setupPgBackRestConfig(clientId);
-					await this.exec(`su postgres -c 'pgbackrest --stanza=podgres --type=diff backup'`).catch(() => { });
+					await this.exec(`su postgres -c 'pgbackrest --stanza=podgres --type=full backup'`).catch(() => { });
 				}
 				await this.doState.storage.deleteAlarm();
 				const r = Response.json({ status: 'stopped' });
@@ -410,6 +467,15 @@ export class PodgresSandboxBase extends Sandbox {
 				await new Promise(r => setTimeout(r, 2000));
 				const check = await this.exec('pgrep -x wal-agent 2>/dev/null && echo STILL_RUNNING || echo ALL_DEAD');
 				return Response.json({ kill: killResult.stdout, check: check.stdout });
+			}
+
+			if (url.pathname === '/rebuild' && request.method === 'POST') {
+				const auth = request.headers.get('Authorization') || '';
+				const env = this.env as Env;
+				if (!env.ADMIN_TOKEN || auth !== `Bearer ${env.ADMIN_TOKEN}`) {
+					return new Response('Unauthorized', { status: 401 });
+				}
+				return await this.handleRebuild();
 			}
 
 			if (url.pathname === '/wal-replay' && request.method === 'POST') {
@@ -630,37 +696,65 @@ export class PodgresSandboxBase extends Sandbox {
 	}
 
 	private async startWALAgent(clientId: string, workerUrl: string, apiKey: string, dbPassword: string): Promise<void> {
-		// Idempotent: skip if already tracked and running
-		const existing = await this.doState.storage.get<string>('wal_agent_proc_id');
-		if (existing) {
-			const processes = await this.listProcesses();
-			if (processes.some((p) => p.id === existing)) return;
-			// Process is dead, clear stale tracking
-			await this.doState.storage.delete('wal_agent_proc_id');
+		// Fix A: dedup concurrent starts (fetch hook + provisioning). If a spawn is
+		// already in flight on this instance, share its promise instead of spawning again.
+		if (this.walAgentStartInFlight) {
+			console.log(`[PodgresSandbox] wal-agent start already in flight, reusing (clientId=${clientId})`);
+			return this.walAgentStartInFlight;
 		}
 
-		await this.exec('mkdir -p /etc/podgres');
-		const envFile = `/etc/podgres/wal-agent-${clientId}.env`;
-		const envContent = [
-			`PODGRES_CLIENT_ID=${clientId}`,
-			`PODGRES_WORKER_URL=${workerUrl}`,
-			`PODGRES_WORKER_TOKEN=${apiKey}`,
-			`PGHOST=127.0.0.1`,
-			`PGPORT=${PG_PORT}`,
-			`PGUSER=podgres`,
-			`PGPASSWORD=${dbPassword}`,
-			`PGDATABASE=podgres`,
-			`WAL_PUBLICATION=podgres_replica_pub`,
-		].join('\n');
-		// Sanitize clientId for PG replication slot name (hyphens are invalid identifiers)
-		const safeSlotId = clientId.replace(/-/g, '_');
-		const envContentWithSlot = envContent + `\nPODGRES_REPLICA_ID=${safeSlotId}`;
-		await this.writeFile(envFile, envContentWithSlot);
+		const run = (async () => {
+			// Cross-instance dedup: storage marker set for the whole spawn window.
+			const marker = await this.doState.storage.get<number>('wal_agent_starting');
+			if (marker !== undefined && Date.now() - marker < PodgresSandboxBase.WAL_AGENT_STARTING_STALE_MS) {
+				console.log(`[PodgresSandbox] wal-agent start marker active (clientId=${clientId}), skipping`);
+				return;
+			}
+			await this.doState.storage.put('wal_agent_starting', Date.now());
 
-		const cmd = `/bin/sh -c 'set -a; . ${envFile}; exec /usr/local/bin/wal-agent >> /tmp/wal-agent.log 2>&1'`;
-		const proc = await this.startProcess(cmd, { autoCleanup: true });
-		await this.doState.storage.put('wal_agent_proc_id', proc.id);
-		console.log(`[PodgresSandbox] wal-agent started for ${clientId} (proc=${proc.id})`);
+			try {
+				// Idempotent: skip if already tracked and running
+				const existing = await this.doState.storage.get<string>('wal_agent_proc_id');
+				if (existing) {
+					const processes = await this.listProcesses();
+					if (processes.some((p) => p.id === existing)) return;
+					// Process is dead, clear stale tracking
+					await this.doState.storage.delete('wal_agent_proc_id');
+				}
+
+				await this.exec('mkdir -p /etc/podgres');
+				const envFile = `/etc/podgres/wal-agent-${clientId}.env`;
+				const envContent = [
+					`PODGRES_CLIENT_ID=${clientId}`,
+					`PODGRES_WORKER_URL=${workerUrl}`,
+					`PODGRES_WORKER_TOKEN=${apiKey}`,
+					`PGHOST=127.0.0.1`,
+					`PGPORT=${PG_PORT}`,
+					`PGUSER=podgres`,
+					`PGPASSWORD=${dbPassword}`,
+					`PGDATABASE=podgres`,
+					`WAL_PUBLICATION=podgres_replica_pub`,
+				].join('\n');
+				// Sanitize clientId for PG replication slot name (hyphens are invalid identifiers)
+				const safeSlotId = clientId.replace(/-/g, '_');
+				const envContentWithSlot = envContent + `\nPODGRES_REPLICA_ID=${safeSlotId}`;
+				await this.writeFile(envFile, envContentWithSlot);
+
+				const cmd = `/bin/sh -c 'set -a; . ${envFile}; exec /usr/local/bin/wal-agent >> /tmp/wal-agent.log 2>&1'`;
+				const proc = await this.startProcess(cmd, { autoCleanup: true });
+				await this.doState.storage.put('wal_agent_proc_id', proc.id);
+				console.log(`[PodgresSandbox] wal-agent started for ${clientId} (proc=${proc.id})`);
+			} finally {
+				await this.doState.storage.delete('wal_agent_starting');
+			}
+		})();
+
+		this.walAgentStartInFlight = run;
+		try {
+			await run;
+		} finally {
+			this.walAgentStartInFlight = null;
+		}
 	}
 
 	private async startReplicator(clientId: string): Promise<void> {
@@ -811,13 +905,19 @@ export class PodgresSandboxBase extends Sandbox {
 			}
 
 			if (hasBackup) {
-				// pgBackRest delta restore (only downloads changed files)
+				// pgBackRest restore with timeline-fork fallback (see restoreFromPgBackRest)
 				await this.exec(`su - postgres -c "mkdir -p ${PGDATA}"`);
-				await this.exec(`su postgres -c 'pgbackrest --stanza=podgres --delta restore'`);
+				await this.restoreFromPgBackRest(restoreClientId || clientId);
 				await this.writeFile(`${PGDATA}/postgresql.conf`, generatePostgresConf(clientId, this.tuneConfig, { readOnly: false }));
 				await this.exec(`chown -R postgres:postgres ${PGDATA}`);
 				await this.configurePgHba();
-				await this.exec(`touch ${PGDATA}/recovery.signal`);
+				// recovery.signal is ONLY for replicas (they boot in recovery to replay
+				// WAL before promote). A primary must never start in recovery — a stuck
+				// hot-standby primary can't be backed up by pgBackRest ([056]) and
+				// blocks every future replica rebuild.
+				if (isReplica) {
+					await this.exec(`touch ${PGDATA}/recovery.signal`);
+				}
 			} else {
 				await this.exec(`su - postgres -c "initdb -D ${PGDATA}"`);
 				await this.writeFile(`${PGDATA}/postgresql.conf`, generatePostgresConf(clientId, this.tuneConfig, { readOnly: isReplica }));
@@ -847,7 +947,7 @@ export class PodgresSandboxBase extends Sandbox {
 			if (!hasBackup) {
 				await this.createQueryUser(dbPassword);
 				await this.createPublication();
-				await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -c 'CREATE SCHEMA IF NOT EXISTS pg_stat_statements_schema; CREATE EXTENSION IF NOT EXISTS pg_stat_statements SCHEMA pg_stat_statements_schema;'"`);
+		await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -c 'CREATE SCHEMA IF NOT EXISTS pg_stat_statements_schema; CREATE EXTENSION IF NOT EXISTS pg_stat_statements SCHEMA pg_stat_statements_schema;'"`);
 
 				// Create stanza (must be done before first backup)
 				const stanzaResult = await this.exec(`su postgres -c 'pgbackrest --stanza=podgres stanza-create'`);
@@ -972,16 +1072,8 @@ export class PodgresSandboxBase extends Sandbox {
 
 		// Try pgBackRest first
 		try {
-			await this.setupPgBackRestConfig(restoreClientId);
-			const pgbrInfo = await this.exec(`su postgres -c 'pgbackrest --stanza=podgres info --output=json'`);
-			if (pgbrInfo.exitCode === 0) {
-				const info = JSON.parse(pgbrInfo.stdout);
-				if (info.length > 0 && info[0].backup && info[0].backup.length > 0) {
-					console.log(`[PodgresSandbox] Restoring from pgBackRest backup (client=${restoreClientId})`);
-					await this.exec(`su postgres -c 'pgbackrest --stanza=podgres --delta restore'`);
-					return;
-				}
-			}
+			await this.restoreFromPgBackRest(restoreClientId);
+			return;
 		} catch (e: any) {
 			console.log(`[PodgresSandbox] pgBackRest restore failed: ${e.message}`);
 		}
@@ -1027,6 +1119,80 @@ exec /usr/local/bin/wal-g "$@"
 		}
 
 		throw new Error('No backup available for restore');
+	}
+
+	/**
+	 * Restores the latest pgBackRest backup for restoreClientId, falling back to
+	 * progressively older backups when the newest one can never be restored.
+	 *
+	 * pgBackRest error [058] surfaces when the latest backup was taken on a forked
+	 * timeline that branched BEFORE the backup's own start LSN — that backup is
+	 * permanently unrestorable. Older backups (taken before the fork) restore fine
+	 * because WAL replay crosses the fork forward. Only backups in the primary's
+	 * repo are usable — replicas never back up their own data.
+	 *
+	 * @throws when no backups exist or all restore attempts fail.
+	 */
+	private async restoreFromPgBackRest(restoreClientId: string): Promise<void> {
+		await this.setupPgBackRestConfig(restoreClientId);
+		const pgbrInfo = await this.exec(`su postgres -c 'pgbackrest --stanza=podgres info --output=json'`);
+		if (pgbrInfo.exitCode !== 0) {
+			throw new Error(`pgbackrest info failed: ${pgbrInfo.stderr || pgbrInfo.stdout}`);
+		}
+		const info = JSON.parse(pgbrInfo.stdout);
+		const backups = (info[0]?.backup || []).map((b: any) => b.label).filter(Boolean);
+		if (backups.length === 0) {
+			throw new Error('No pgBackRest backups available for restore');
+		}
+
+		const ordered = [...backups].reverse();
+		let lastErr = '';
+		for (const label of ordered) {
+			console.log(`[PodgresSandbox] Restoring from pgBackRest backup ${label} (client=${restoreClientId})`);
+			const restoreResult = await this.exec(`su postgres -c "pgbackrest --stanza=podgres --delta --force restore --set=${label}"`);
+			if (restoreResult.exitCode === 0) {
+				console.log(`[PodgresSandbox] pgBackRest restore ok from ${label} (client=${restoreClientId})`);
+				return;
+			}
+			lastErr = restoreResult.stderr || restoreResult.stdout || `unknown (code ${restoreResult.exitCode})`;
+			console.log(`[PodgresSandbox] restore attempt ${label} failed: ${lastErr}`);
+			if (!lastErr.includes('058')) {
+				break;
+			}
+		}
+		throw new Error(`pgbackrest restore failed (all backups): ${lastErr}`);
+	}
+
+	/**
+	 * Fix D (WAL_AGENT_RELIABILITY_SPEC): repair sequences that lag their owning table.
+	 * pgBackRest restore replays table data but sequence last_value can be behind
+	 * max(id) — next INSERT then collides with an existing PK (23505). Iterates every
+	 * sequence owned by a table column and setval()s it to COALESCE(max(col), 1).
+	 * Uses the writeFile + psql -f pattern (avoids shell-quoting issues).
+	 */
+	private async repairSequences(): Promise<void> {
+		const sql = `DO $$
+DECLARE r record;
+BEGIN
+  FOR r IN
+    SELECT n.nspname AS sch, c.relname AS tbl, a.attname AS col, s.relname AS seq
+    FROM pg_class s
+    JOIN pg_depend d ON d.objid = s.oid AND d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass
+    JOIN pg_class c ON d.refobjid = c.oid
+    JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = d.refobjsubid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE s.relkind = 'S' AND a.attnum > 0
+  LOOP
+    EXECUTE format('SELECT setval(%L, GREATEST(COALESCE((SELECT max(%I) FROM %I.%I), 1), 1), true)',
+      r.sch || '.' || r.seq, r.col, r.sch, r.tbl);
+  END LOOP;
+END $$;`;
+		await this.writeFile('/tmp/repair_seq.sql', sql);
+		const res = await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -v ON_ERROR_STOP=1 -f /tmp/repair_seq.sql"`);
+		if (res.exitCode !== 0) {
+			throw new Error(`sequence repair failed: ${res.stderr || res.stdout}`);
+		}
+		console.log(`[PodgresSandbox] sequences repaired after restore`);
 	}
 
 	/**
@@ -1082,10 +1248,22 @@ exec /usr/local/bin/wal-g "$@"
 			await this.restoreFromBackup(clientId);
 			await this.writeFile(`${PGDATA}/postgresql.conf`, generatePostgresConf(clientId, tuneCfg, { readOnly: false }));
 			await this.exec(`chown -R postgres:postgres ${PGDATA}`);
+			// recovery.signal = PITR: every restore (primary AND replica) replays the
+			// archived WAL (restore_command = pgbackrest archive-get) up to the last
+			// pushed segment instead of stopping at the backup point. This is what
+			// makes primary restores lossless — without it, an unplanned eviction
+			// discards every commit after the last explicit backup (backups only run
+			// on /backup, /stop, rebuild). Replay ends with an automatic promote
+			// (recovery.signal without standby.signal), then the recovery monitor
+			// below force-promotes if 60s elapse. pgBackRest [056] backups-abort-on-
+			// recovering-cluster is not a risk: /backup calls ensurePostgres first.
 			await this.exec(`touch ${PGDATA}/recovery.signal`);
 
 			const pgStart = await this.exec(`su - postgres -c "pg_ctl -D ${PGDATA} -l /tmp/pg.log -o '-p ${PG_PORT} -k /tmp' start"`);
-			if (pgStart.exitCode !== 0) throw new Error(`pg_ctl restore failed`);
+			if (pgStart.exitCode !== 0) {
+				const pgLog = await this.exec('cat /tmp/pg.log 2>/dev/null || echo "no pg log"');
+				throw new Error(`pg_ctl restore failed: ${pgLog.stdout?.trim() || pgStart.stderr}`);
+			}
 
 			await this.ensureWSBridge(clientId).catch((e) =>
 				console.error(`[PodgresSandbox] ws bridge restore failed: ${e.message}`),
@@ -1132,22 +1310,95 @@ exec /usr/local/bin/wal-g "$@"
 				if (ready.stdout.trim() === 'ready') break;
 				await new Promise((r) => setTimeout(r, 1000));
 			}
+
+			// Self-heal: a DO that was interrupted mid-cold-start (sandbox teardown,
+			// VM stop) can leave PG running as a hot standby (in recovery). pg_isready
+			// reports "ready" for a standby, so the restore path never re-runs and a
+			// stuck standby can persist forever:
+			//   - PRIMARY stuck in recovery → pgBackRest backup aborts ([056]) and
+			//     rebuilds can never run.
+			//   - REPLICA stuck in recovery → read-only PG: wal-replay INSERTs and the
+			//     auto-create-DDL path fail with 25006, the queue stalls, and the
+			//     replica silently diverges while still serving stale reads.
+			// Detect pg_is_in_recovery() on the warm path and promote back.
+			//
+			// Replica guard: a JUST-restored replica is legitimately in recovery
+			// while it replays WAL (the justRestored branch above owns the promote
+			// for that window). Only warm-heal a replica whose cold start began
+			// > STALE_RECOVERY_MS ago — i.e. the previous instance's restore+promote
+			// died and nobody ever finished it.
+			const inRecovery = await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -tAc 'SELECT pg_is_in_recovery()'"`);
+			if (inRecovery.stdout.trim() === 't') {
+				let shouldPromote = true;
+				if (isReplica) {
+					const STALE_RECOVERY_MS = 120_000;
+					const computeStartAt = (await this.doState.storage.get<number>('compute_start_at')) || 0;
+					shouldPromote = Date.now() - computeStartAt > STALE_RECOVERY_MS;
+					if (!shouldPromote) {
+						console.log('[PodgresSandbox] replica in recovery but cold start < 120s ago — replay in progress, skipping warm promote');
+					}
+				}
+				if (shouldPromote) {
+					console.log(`[PodgresSandbox] ${isReplica ? 'replica' : 'primary'} PG detected in recovery on warm path — promoting`);
+					await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -c 'SELECT pg_promote(wait := true, wait_seconds := 60);'"`);
+					const postPromote = await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -tAc 'SELECT pg_is_in_recovery()'"`);
+					if (postPromote.stdout.trim() !== 'f') {
+						console.error('[PodgresSandbox] WARNING: warm-path pg_promote() did not resolve recovery mode');
+					} else {
+						console.log('[PodgresSandbox] warm-path pg_promote() succeeded — PG now read-write');
+					}
+				}
+			}
 		}
 
 		await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -c 'CREATE SCHEMA IF NOT EXISTS pg_stat_statements_schema; CREATE EXTENSION IF NOT EXISTS pg_stat_statements SCHEMA pg_stat_statements_schema;'"`);
+
+		// Fix D (WAL_AGENT_RELIABILITY_SPEC): after every restore, sequences restored from
+		// backup can lag max(id) of their owning table (e.g. users_id_seq.last_value <
+		// max(users.id)) → next INSERT gets a duplicate PK (SQLSTATE 23505). Repair all
+		// sequence-owned columns to COALESCE(max(col), 1). Best-effort — never blocks boot.
+		if (justRestored) {
+			try {
+				await this.repairSequences();
+			} catch (err: any) {
+				console.error(`[PodgresSandbox] sequence repair failed: ${err.message}`);
+			}
+		}
 
 		const result = await this.doState.storage.get<any>('provision_result');
 		await this.writeFile('/etc/pgbouncer/userlist.txt', `"${result?.user || 'podgres'}" "${this.getDbPassword(result)}"`);
 
 		await this.exec('id -u pgbouncer &>/dev/null || useradd -r -s /bin/false pgbouncer');
-		await this.exec('rm -f /tmp/.s.PGSQL.5432 /tmp/.s.PGSQL.5432.lock /tmp/pgbouncer.pid');
-		// Kill any stale pgbouncer process from previous run
-		await this.exec('pkill -f "pgbouncer.*pgbouncer.ini" 2>/dev/null || true');
-		await new Promise((r) => setTimeout(r, 200));
-		const bd = await this.exec('pgbouncer -d /etc/pgbouncer/pgbouncer.ini 2>/tmp/bouncer.log');
-		if (bd.exitCode !== 0) {
-			const bLog = await this.exec('cat /tmp/bouncer.log');
-			console.error(`[PodgresSandbox] pgbouncer cold-start failed (exit=${bd.exitCode}): ${bLog.stdout || bd.stderr}`);
+		// Concurrent cold starts (e.g. two wal-replay requests) can race this block:
+		// one instance's rm/pkill interleaves with the other's socket bind, producing
+		// "FATAL unix socket is in use". Skip the whole start when one is already up.
+		const bouncerUp = await this.exec('pgrep -f "pgbouncer.*pgbouncer.ini" >/dev/null && echo up || echo down');
+		if (bouncerUp.stdout.trim() === 'up') {
+			console.log('[PodgresSandbox] pgbouncer already running, skipping start');
+		} else {
+			// Retry loop: a sandbox runtime teardown can leave a stale
+			// /tmp/.s.PGSQL.5432 socket behind while killing the old pgbouncer
+			// without cleanup — the next start then dies with "FATAL unix socket
+			// is in use" and pgbouncer stays dead (blocking prepare-ws). Kill,
+			// clean, start, VERIFY (pg_isready on 5432), retry up to 3x.
+			let started = false;
+			for (let attempt = 1; attempt <= 3 && !started; attempt++) {
+				await this.exec('pkill -f "pgbouncer.*pgbouncer.ini" 2>/dev/null || true');
+				await new Promise((r) => setTimeout(r, 300));
+				await this.exec('rm -f /tmp/.s.PGSQL.5432 /tmp/.s.PGSQL.5432.lock /tmp/pgbouncer.pid');
+				const bd = await this.exec('pgbouncer -d /etc/pgbouncer/pgbouncer.ini 2>/tmp/bouncer.log');
+				const check = await this.exec(`su - postgres -c "pg_isready -h 127.0.0.1 -p 5432 -q && echo up || echo down"`);
+				if (check.stdout.trim() === 'up') {
+					started = true;
+					console.log(`[PodgresSandbox] pgbouncer started (attempt ${attempt})`);
+				} else {
+					const bLog = await this.exec('cat /tmp/bouncer.log 2>/dev/null');
+					console.error(`[PodgresSandbox] pgbouncer cold-start attempt ${attempt}/3 failed (exit=${bd.exitCode}): ${bLog.stdout || 'no log'}`);
+				}
+			}
+			if (!started) {
+				console.error('[PodgresSandbox] pgbouncer cold-start failed after 3 attempts');
+			}
 		}
 
 		// Restart replicator sidecar for replicas after cold start
@@ -1424,28 +1675,12 @@ exec /usr/local/bin/wal-g "$@"
 						if (rows.length > 0) this.doState.waitUntil(this.persistReplicaCache());
 					}
 
-					let hasLegacyReplica = false;
-					for (const [replicaId, info] of this.replicaCache) {
-						if (info.queueId && info.queueName) {
-							await sendQueueMessage(env, info.queueId, {
-								clientId, replicaId,
-								type: 'ddl',
-								payload: { sql },
-								timestamp: Date.now(),
-							});
-						} else {
-							hasLegacyReplica = true;
-						}
-					}
-
-					if (hasLegacyReplica) {
-						await env.WAL_EVENTS_QUEUE.send({
-							clientId, type: 'ddl',
-							payload: { sql },
-							timestamp: Date.now(),
-						});
-					}
-					console.log(`[ddl-replicate] sent DDL for ${clientId}: ${sql.substring(0, 100)} (${this.replicaCache.size} replicas)`);
+					const refs = [...this.replicaCache.entries()].map(([replicaId, info]) => ({
+						replicaId,
+						queueId: info.queueId,
+						queueName: info.queueName,
+					}));
+					await sendDdlToReplicas(env, clientId, sql, refs);
 				} catch (err: any) {
 					console.error(`[ddl-replicate] failed: ${err.message}`);
 				}
@@ -1708,7 +1943,7 @@ exec /usr/local/bin/wal-g "$@"
 				if (!event.newRow?.length) return null;
 				const cols = event.newRow.map(c => `"${c.name}"`).join(', ');
 				const vals = event.newRow.map(c => esc(c.value)).join(', ');
-				return `INSERT INTO ${table} (${cols}) VALUES (${vals});`;
+				return `INSERT INTO ${table} (${cols}) VALUES (${vals}) ON CONFLICT DO NOTHING;`;
 			}
 			case 'UPDATE': {
 				if (!event.newRow?.length || !event.oldKey?.length) return null;
@@ -2006,6 +2241,163 @@ exec /usr/local/bin/wal-g "$@"
 		});
 	}
 
+	private async handleRebuild(): Promise<Response> {
+		const provisionConfig = await this.doState.storage.get<any>('provision_config');
+		const isReplica = provisionConfig?.mode === 'replica';
+		if (!isReplica) {
+			return Response.json({ error: 'Rebuild only supported on replicas' }, { status: 400 });
+		}
+
+		const clientId = provisionConfig.clientId;
+		const replicaId = provisionConfig.replicaId || clientId;
+		console.log(`[rebuild] starting rebuild of replica ${replicaId} (client=${clientId})`);
+
+		// Single-flight: DO events are serialized per instance, so check-then-set is
+		// atomic — a concurrent /rebuild (double-claimed race) bails out here.
+		if (await this.doState.storage.get<string>(PodgresSandboxBase.REBUILD_STATE_KEY) === 'rebuilding') {
+			console.log(`[rebuild] ${replicaId} rebuild already in progress, skipping`);
+			return Response.json({ ok: false, error: 'Rebuild already in progress' }, { status: 409 });
+		}
+
+		try {
+			await this.doState.storage.put(PodgresSandboxBase.REBUILD_STATE_KEY, 'rebuilding');
+
+			// 1. Stop the replicator sidecar (it may be applying stale state).
+			try {
+				await this.exec('pkill -f replicator 2>/dev/null || true');
+			} catch { }
+			await this.doState.storage.delete('replicator_proc_id');
+
+			// 2. Stop PG so ensurePostgres takes the full restore path.
+			const pgStop = await this.exec(`su - postgres -c "pg_ctl -D ${PGDATA} -m fast stop" 2>&1`).catch(() => ({ exitCode: 1, stdout: '', stderr: '' }));
+			console.log(`[rebuild] pg_ctl stop exit=${pgStop.exitCode} ${pgStop.stdout || pgStop.stderr || ''}`);
+
+			// 3. Full restore path (restoreFromBackup → start → promote → replicator restart).
+			// Replicas have no backup repo of their own — restore must read the PRIMARY's
+			// backups, so pin restore_client_id (it may be stale/missing on old replicas).
+			await this.doState.storage.put('restore_client_id', provisionConfig.primaryClientId || clientId);
+			await this.ensurePostgres(clientId);
+
+			// 4. Re-arm the D1 checkpoint to the RESTORED cluster's WAL position — NOT 0/0.
+			// The fresh backup (taken just before rebuild) already contains every event up
+			// to this LSN, so replaying queued events ≤ it would duplicate rows. Setting the
+			// checkpoint here makes dedup skip what's already in the data and apply only
+			// events newer than the restore point.
+			try {
+				const env = this.env as Env;
+				const dbInst = createDb(env.DB);
+				const lsnRow = await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -tAc 'SELECT pg_current_wal_lsn()'"`);
+				const restoredLsn = (lsnRow.stdout || '').trim();
+				if (restoredLsn) {
+					await dbInst.update(replicaState)
+						.set({ appliedLsn: restoredLsn, receivedLsn: restoredLsn, updatedAt: Math.floor(Date.now() / 1000) })
+						.where(eq(replicaState.replicaId, replicaId));
+					console.log(`[rebuild] D1 checkpoint armed to restored LSN ${restoredLsn} for ${replicaId}`);
+				} else {
+					console.error(`[rebuild] could not read restored LSN (stdout=${lsnRow.stdout})`);
+				}
+			} catch (err: any) {
+				console.error(`[rebuild] D1 checkpoint re-arm failed (continuing): ${err.message}`);
+			}
+
+			// 4b. Hard invariant: NEVER mark a replica 'active' while its PG is still
+			// in recovery (read-only). A read-only replica cannot apply wal-replay
+			// INSERTs or the auto-create-DDL path (25006), so the queue stalls and
+			// the replica silently diverges — while still serving stale reads. If the
+			// restore+promote did not land, the rebuild FAILS loudly instead of
+			// "healing" into read-only.
+			const recoveryCheck = await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -tAc 'SELECT pg_is_in_recovery()'"`);
+			if (recoveryCheck.stdout.trim() !== 'f') {
+				throw new Error(`replica PG still in recovery after rebuild (pg_is_in_recovery=${recoveryCheck.stdout.trim()})`);
+			}
+			console.log('[rebuild] replica PG verified read-write (pg_is_in_recovery=f)');
+
+			// 5. Terminal state — the DO (the only code that knows the outcome) writes
+			// its own D1 status. The orchestrator may die at any point after this; the
+			// row can no longer be stranded because the write already happened here.
+			await this.markReplicaD1Status('active', replicaId);
+			await this.doState.storage.put(PodgresSandboxBase.REBUILD_STATE_KEY, 'ok');
+
+			console.log(`[rebuild] replica ${replicaId} rebuilt successfully`);
+			return Response.json({ ok: true, replicaId, status: 'catchup' });
+		} catch (err: any) {
+			console.error(`[rebuild] failed for ${replicaId}: ${err.message}`);
+			// Failure is retryable: D1 → 'broken', clear the marker so the next trigger
+			// re-claims and re-fires (restore is idempotent).
+			await this.markReplicaD1Status('broken', replicaId);
+			await this.doState.storage.delete(PodgresSandboxBase.REBUILD_STATE_KEY);
+			return Response.json({ ok: false, error: err.message }, { status: 500 });
+		}
+	}
+
+	/**
+	 * Terminal D1 status write for this replica — the DO owns its own state machine
+	 * transitions (see REBUILD_STATE_KEY). Best-effort: if the write fails, the
+	 * marker/boot-reconcile and re-claim paths are the backstops.
+	 */
+	private async markReplicaD1Status(status: 'active' | 'broken', replicaId: string): Promise<void> {
+		try {
+			const env = this.env as Env;
+			const dbInst = createDb(env.DB);
+			await dbInst.update(replicas)
+				.set({ status, updatedAt: Math.floor(Date.now() / 1000) })
+				.where(eq(replicas.replicaId, replicaId));
+			console.log(`[rebuild] replica ${replicaId} D1 status -> ${status}`);
+		} catch (err: any) {
+			console.error(`[rebuild] D1 status write failed for ${replicaId} (${status}): ${err.message}`);
+		}
+	}
+
+	/**
+	 * Event-driven repair of stale rebuild state, run once per DO instance on the
+	 * next interaction (no scheduler, no polling). Uses `rebuild_state`, which
+	 * survives DO eviction, as the source of truth:
+	 *
+	 *   - marker 'rebuilding' → the previous rebuild died mid-flight; the replica
+	 *     cannot be trusted, mark D1 'broken' (retryable by the next trigger).
+	 *   - marker 'ok' + D1 row 'rebuilding' → rebuild completed but the terminal
+	 *     D1 write was lost; re-apply 'active'.
+	 *   - marker absent + D1 row 'rebuilding' → claim died before /rebuild ran;
+	 *     deliberately untouched — this DO never rebuilt, so 'active' would be a
+	 *     lie. The re-claim path re-fires a real rebuild.
+	 */
+	private async reconcileRebuildState(): Promise<void> {
+		if (this.rebuildStateReconciled) return;
+		this.rebuildStateReconciled = true;
+		try {
+			const provisionConfig = await this.doState.storage.get<any>('provision_config');
+			if (provisionConfig?.mode !== 'replica') return;
+			const replicaId = provisionConfig.replicaId || provisionConfig.clientId;
+			if (!replicaId) return;
+
+			const marker = await this.doState.storage.get<string>(PodgresSandboxBase.REBUILD_STATE_KEY);
+			if (!marker) return;
+
+			const env = this.env as Env;
+			const dbInst = createDb(env.DB);
+			const now = Math.floor(Date.now() / 1000);
+			const row = await dbInst.select({ status: replicas.status })
+				.from(replicas)
+				.where(eq(replicas.replicaId, replicaId))
+				.limit(1);
+
+			if (marker === 'rebuilding') {
+				await dbInst.update(replicas)
+					.set({ status: 'broken', updatedAt: now })
+					.where(eq(replicas.replicaId, replicaId));
+				await this.doState.storage.delete(PodgresSandboxBase.REBUILD_STATE_KEY);
+				console.log(`[rebuild] boot reconcile: ${replicaId} died mid-rebuild -> broken (retryable)`);
+			} else if (marker === 'ok' && row[0]?.status === 'rebuilding') {
+				await dbInst.update(replicas)
+					.set({ status: 'active', updatedAt: now })
+					.where(eq(replicas.replicaId, replicaId));
+				console.log(`[rebuild] boot reconcile: ${replicaId} completed rebuild, D1 -> active`);
+			}
+		} catch (err: any) {
+			console.error(`[rebuild] boot reconcile failed: ${err.message}`);
+		}
+	}
+
 	private async handleDestroy(): Promise<Response> {
 		try {
 			const provisionConfig = await this.doState.storage.get<any>('provision_config');
@@ -2013,7 +2405,7 @@ exec /usr/local/bin/wal-g "$@"
 			const isReplica = provisionConfig?.mode === 'replica';
 			if (clientId && !isReplica) {
 				await this.setupPgBackRestConfig(clientId);
-				const bp = await this.exec(`su postgres -c 'pgbackrest --stanza=podgres --type=diff backup'`);
+				const bp = await this.exec(`su postgres -c 'pgbackrest --stanza=podgres --type=full backup'`);
 				if (bp.exitCode !== 0) {
 					console.error(`[PodgresSandbox] destroy pgbackrest failed: ${bp.stderr || bp.stdout}`);
 				}

@@ -1,9 +1,9 @@
 # Podgres WebSocket Query Router — Engineering Spec
 
-**Status**: Phase 0 shipped and validated end-to-end (2026-07-31); Phase 1 next
-**Date**: 2026-07-31
+**Status**: Phase 0 + Phase 1 shipped and validated (2026-07-31); WS DDL replication fixed (2026-08-01); Phase 2 next
+**Date**: 2026-07-31 (updated 2026-08-01)
 **Author**: Miiglu LTD
-**Related**: [`REPLICA_SPEC.md`](./REPLICA_SPEC.md) §13 (Query Routing on Worker), [`PER_REPLICA_QUEUE_SPEC.md`](./PER_REPLICA_QUEUE_SPEC.md), [`BRIDGE_SPEC.md`](./BRIDGE_SPEC.md), [`ORM_CLIENT_SPEC.md`](./ORM_CLIENT_SPEC.md)
+**Related**: [`REPLICA_SPEC.md`](./REPLICA_SPEC.md) §7 (DDL replication), §13 (Query Routing on Worker), [`PER_REPLICA_QUEUE_SPEC.md`](./PER_REPLICA_QUEUE_SPEC.md), [`BRIDGE_SPEC.md`](./BRIDGE_SPEC.md), [`ORM_CLIENT_SPEC.md`](./ORM_CLIENT_SPEC.md)
 
 ---
 
@@ -274,8 +274,9 @@ statement text alone is insufficient for correctness. Rules apply to the unit's 
 
 **→ PRIMARY (write / unsafe-on-standby):**
 - `INSERT`, `UPDATE`, `DELETE`, `COPY FROM`, `TRUNCATE`, `MERGE`
-- `CREATE`, `ALTER`, `DROP`, `COMMENT`, `GRANT`, `REVOKE` (DDL — also already shipped via
-  per-replica queues, but the router must route the statement itself to the primary)
+- `CREATE`, `ALTER`, `DROP`, `COMMENT`, `GRANT`, `REVOKE` (DDL — also replicated to the
+  replicas by the router itself, §6.9, mirroring the REST `handleQuery` path from
+  `PER_REPLICA_QUEUE_SPEC.md` §1.2)
 - `SELECT ... FOR UPDATE | FOR SHARE`
 - `SELECT INTO`
 - Multi-statement units (multiple `;`-separated statements)
@@ -395,6 +396,39 @@ replica leg is in use for this connection, **mirrored** to the replica leg. Both
 responses for the mirrored command are swallowed except the primary's, which is relayed to
 the client. Without this, session GUCs diverge between the read backend and the write
 backend — the #2 correctness risk after prepared statements.
+
+### 6.9 DDL replication over WS (shipped 2026-08-01)
+
+**Discovery (from live testing against `router-dbg-1785505572` + its replica):** schema DDL
+issued over the WebSocket transport **never reached replicas** — `CREATE TABLE` via WS
+followed by a replica read returned `42P01`, while the identical `CREATE TABLE` via REST
+`/v1/databases/:id/query` replicated fine. Root cause: DDL interception lived **only** in
+`PodgresSandbox.handleQuery` (REST); the WAL stream cannot carry DDL because the wal-agent
+decoder emits DML change types only (`INSERT`/`UPDATE`/`DELETE`/`TRUNCATE`,
+`wal-agent/internal/decoder/decoder.go:13`), and the WS tunnel observed no bytes at all.
+
+**Fix (fire-and-forget, never alters the byte relay):**
+- The Router DO runs a `QueryInspector` (`src/do/pgProtocol.ts`) over client→primary traffic
+  (`ro` legs skipped — their DDL always fails at the read-only replica, so replicating it
+  would be wrong). It buffers and decodes simple-protocol `Query ('Q')` and extended-protocol
+  `Parse ('P')` messages — same framing as §6.1 — and self-disables permanently on any
+  malformed byte sequence so the relay can never be corrupted.
+- On a statement matching `DDL_PATTERN` (`/^\s*(CREATE|ALTER|DROP|TRUNCATE|COMMENT|GRANT|REVOKE)\b/i`),
+  the router fires `replicateDdl()` via `this.ctx.waitUntil` (fire-and-forget; the request
+  never waits on it, and a failure is logged, not thrown).
+- `replicateDdl()` / `sendDdlToReplicas()` / `loadActiveReplicas()` live in
+  **`src/replication.ts`**, extracted verbatim from `handleQuery` so REST and WS share one
+  DDL path: per-replica queue via `sendQueueMessage` when the replica has one, else legacy
+  `WAL_EVENTS_QUEUE` fallback. `PodgresSandbox.handleQuery` was refactored to call the same
+  helper (behavior unchanged).
+- Log prefix `[ddl-replicate]`, identical to the REST path, so `wrangler tail`/logs can't
+  tell the transports apart.
+
+**Latent bug found and fixed in the same change:** `StartupParser` previously **dropped**
+leftover bytes when an `SSLRequest` and the startup message were coalesced into one frame
+(consumed the SSL message, reset its buffer, lost the startup) → the router would never
+detect the mode and the connection would hang undetected. It now preserves trailing bytes
+and tracks `consumed` so the inspector is only ever fed post-startup traffic.
 
 ---
 
@@ -577,12 +611,46 @@ set `ROUTER_ENABLED` ≠ `"true"` (the current gate).
 >   through the router path (`mode=` log appears on startup parse).
 
 ### Phase 1: Connection-level modes
-- [ ] Mode detection (`ro`/`wo` from `options` + `?mode=` override)
-- [ ] `wo`: primary leg, raw relay
-- [ ] `ro`: replica leg via `/replica-cache` selection + replica `wsConnect`; reject with
+- [x] Mode detection (`ro`/`wo` from `options` + `?mode=` override)
+- [x] `wo`: primary leg, raw relay
+- [x] `ro`: replica leg via `/replica-cache` selection + replica `wsConnect`; reject with
       `57000` when no eligible replica
-- [ ] e2e: `ro` connection returns replica data; `wo` returns primary; mode detection unit
+- [x] e2e: `ro` connection returns replica data; `wo` returns primary; mode detection unit
       tests
+
+> **Phase 1 shipped 2026-07-31 and validated end-to-end.**
+>
+> - Unit: `applyModeOverride` + `encodePgError` added to `pgProtocol.ts`; `test/pgProtocol.test.ts`
+>   now 35 checks, all passing (`npx tsx test/pgProtocol.test.ts`).
+> - Router DO restructured for lazy leg selection: the client socket is accepted first, the
+>   startup message is parsed (mode detection + `?mode=` override), then exactly one leg opens —
+>   `wo`/`rw` → primary (raw relay, unchanged), `ro` → replica via the primary's
+>   `/replica-cache` (D1 `status='active'` fallback). Pending startup bytes flush to the leg
+>   once it opens; a single in-flight promise guards concurrent message events.
+> - Verified live against `router-dbg-1785505572` (starter) + replica `rep_router-dbg-17855_ms9iktf5`:
+>   - `rw`/`wo` connections → `SHOW default_transaction_read_only` = `off` (primary)
+>   - `ro` connection → `on` (replica); `INSERT` on `ro` rejected `25006` (replica PG
+>     `default_transaction_read_only = on`, `PodgresSandbox.ts:148`)
+>   - `INSERT` via `rw`/`wo` wrote to the primary; after WAL catch-up the `ro` connection
+>     returned the replicated rows (DDL also replicated: `users`/`posts` present on replica)
+>   - `ro` with the replica container cold-starting → `57000` (spec-correct — never silently
+>     route read-only intent to primary); retry after warm-up succeeds
+> - Known hardening (Phase 3): on `ro`, a *provisioned but cold* replica is rejected instead
+>   of retried — add a bounded retry in `openLeg` for `prepare-ws`/`wsConnect` failures that
+>   are distinct from "no eligible replica".
+
+### Phase 1.5: DDL replication over WS (shipped 2026-08-01)
+- [x] `QueryInspector` in `pgProtocol.ts`: buffered, self-disabling decoder for post-startup
+      `Q`/`P` messages (reuses §6.1 framing); unit-covered in `test/pgProtocol.test.ts`
+- [x] Shared DDL helpers in `src/replication.ts` (`DDL_PATTERN`, `loadActiveReplicas`,
+      `sendDdlToReplicas`, `replicateDdl`) extracted from `handleQuery`
+- [x] Router DO observes client→primary traffic and fire-and-forget replicates DDL
+      (`ro` legs skipped; relay never altered)
+- [x] `StartupParser` preserves leftover bytes after a skipped `SSLRequest` (coalesced-frame
+      fix) and tracks `consumed`
+
+> **Why**: live testing found WS-issued `CREATE TABLE` never reached replicas (`42P01` on
+> replica read) while REST did — DDL interception existed only in `handleQuery`. See §6.9.
 
 ### Phase 2: `rw` multiplexer
 - [ ] Request-unit framing (§6.1) + SQL extraction (`Q`/`P`)
@@ -663,3 +731,13 @@ set `ROUTER_ENABLED` ≠ `"true"` (the current gate).
   `developers.cloudflare.com/durable-objects/best-practices/websockets/`
 - Podgres internal — `REPLICA_SPEC.md`, `PER_REPLICA_QUEUE_SPEC.md`, `BRIDGE_SPEC.md`,
   `ORM_CLIENT_SPEC.md`
+
+---
+
+## 16. Version History
+
+| Date | Change |
+|---|---|
+| 2026-07-31 | Phase 0 shipped: router skeleton, auth via `/prepare-ws`, startup parser, raw relay; `Blob` trap in §8.1 fixed |
+| 2026-07-31 | Phase 1 shipped: `ro`/`wo` connection-level modes, `57000` on no-replica, replica leg via `/replica-cache` |
+| 2026-08-01 | Phase 1.5: DDL replication over WS — `QueryInspector` (Q/P decode), shared `src/replication.ts` helpers, fire-and-forget `replicateDdl` in router; `StartupParser` coalesced-SSL fix (§6.9) |

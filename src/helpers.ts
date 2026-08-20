@@ -109,7 +109,11 @@ export async function createReplicaQueue(env: Env, replicaId: string): Promise<R
 			type: 'worker',
 			settings: {
 				batch_size: 100,
-				max_retries: 5,
+				// WAL events must NEVER be dropped: the replica DO cold-start (full restore,
+				// 1-2 min) exceeds any small retry budget. High cap + DLQ = nothing lost
+				// silently; overflow lands in podgres-wal-dlq for inspection.
+				max_retries: 100,
+				dead_letter_queue: 'podgres-wal-dlq',
 				max_wait_time_ms: 0,
 			},
 		}),

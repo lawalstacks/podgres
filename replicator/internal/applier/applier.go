@@ -3,7 +3,6 @@ package applier
 import (
 	"context"
 	"fmt"
-	"log"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -71,8 +70,11 @@ func (a *Applier) Apply(ctx context.Context, req ApplyRequest) (*ApplyResult, er
 			continue
 		}
 		if _, err := tx.Exec(ctx, sql); err != nil {
-			log.Printf("[replicator] exec error: %v sql=%s", err, sql)
-			continue
+			// Fail fast: in PostgreSQL any statement error aborts the whole
+			// transaction, so swallowing and continuing poisons every later
+			// statement and COMMIT returns "commit unexpectedly resulted in
+			// rollback" — the publisher then re-sends the same batch forever.
+			return nil, fmt.Errorf("exec: %w (sql=%s)", err, sql)
 		}
 		applied++
 	}
@@ -98,7 +100,11 @@ func (a *Applier) buildSQL(ev Event) string {
 			cols[i] = fmt.Sprintf(`"%s"`, c.Name)
 			vals[i] = escapeValue(c.Value)
 		}
-		return fmt.Sprintf(`INSERT INTO %s (%s) VALUES (%s)`,
+		// Idempotent apply: after a restore the replica's data already contains
+		// rows whose WAL is replayed again — ON CONFLICT DO NOTHING turns the
+		// resulting duplicate-key (23505) into a no-op instead of aborting the
+		// batch and looping the publisher forever.
+		return fmt.Sprintf(`INSERT INTO %s (%s) VALUES (%s) ON CONFLICT DO NOTHING`,
 			table, strings.Join(cols, ", "), strings.Join(vals, ", "))
 
 	case "UPDATE":

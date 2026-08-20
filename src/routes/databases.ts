@@ -3,6 +3,7 @@ import { getSandbox } from '@cloudflare/sandbox';
 import { createDb, databases, desc, eq, ne, and, replicas, replicaState } from '../../db';
 import type { Env, Region } from '../types';
 import { getSandboxNamespace, getSandboxStub, createReplicaQueue, deleteReplicaQueue } from '../helpers';
+import { triggerReplicaRebuild } from '../rebuild';
 import { TIER_FEATURES } from '../tiers';
 
 /**
@@ -629,6 +630,34 @@ app.get('/databases/:clientId/replicas/:replicaId/status', async (c) => {
 		});
 	} catch (err: any) {
 		return c.json({ error: err.message }, 404);
+	}
+});
+
+/**
+ * Fix E rebuild trigger (WAL_AGENT_RELIABILITY_SPEC): rebuilds a replica from the
+ * latest primary backup. Manual/admin variant — the same shared orchestration
+ * (`triggerReplicaRebuild`) also auto-fires from the read path and the cron sweep.
+ * Lifecycle: broken/active → rebuilding (atomic claim) → active | back to broken.
+ */
+app.post('/databases/:clientId/replicas/:replicaId/rebuild', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const replicaId = c.req.param('replicaId');
+
+		const db = createDb(c.env.DB);
+		const row = await db.select().from(replicas)
+			.where(and(eq(replicas.clientId, clientId), eq(replicas.replicaId, replicaId)))
+			.limit(1);
+		if (row.length === 0) return c.json({ error: 'Replica not found' }, 404);
+		const replica = row[0];
+		if (replica.status === 'deleted') return c.json({ error: 'Replica has been deleted' }, 410);
+
+		const result = await triggerReplicaRebuild(c.env, clientId, replica as any);
+		if (result.skipped) return c.json({ ok: false, error: 'Rebuild already in progress' }, 409);
+		if (!result.ok) return c.json({ error: `Rebuild failed: ${result.error}` }, 502);
+		return c.json({ ok: true, replicaId, status: 'active' });
+	} catch (err: any) {
+		return c.json({ error: err.message }, 500);
 	}
 });
 

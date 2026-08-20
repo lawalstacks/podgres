@@ -1,5 +1,5 @@
 import { DurableObject } from 'cloudflare:workers';
-import { createDb, eq, databases, credits } from '../../db';
+import { createDb, eq, databases, credits, balances, sql } from '../../db';
 import type { Env, Region, ProvisionRequest } from '../types';
 import { getSandboxNamespace } from '../helpers';
 
@@ -89,6 +89,29 @@ export class PodgresDO extends DurableObject<Env> {
 				balanceUsd: tier === 'free' ? 0 : 10,
 				totalSpent: 0,
 			});
+
+			// Billing gate (canRunQuery) reads podgres_balances, NOT credits — a fresh
+			// client seeded only into credits started life blocked with "Balance
+			// depleted". Mirror the credit into balances so provisioning yields a
+			// usable client (10 free USD for paid tiers, 0 for free).
+			const seedBalance = tier === 'free' ? 0 : 10;
+			const monthKey = `${new Date().getUTCFullYear()}-${String(new Date().getUTCMonth() + 1).padStart(2, '0')}`;
+			await db
+				.insert(balances)
+				.values({
+					id: `bal_${clientId}`,
+					clientId,
+					tier,
+					balanceUsd: seedBalance,
+					totalDeposited: seedBalance,
+					totalSpent: 0,
+					freeHoursUsed: 0,
+					freeHoursResetMonth: monthKey,
+				})
+				.onConflictDoUpdate({
+					target: balances.clientId,
+					set: { balanceUsd: seedBalance, tier },
+				});
 
 			console.log(`[PodgresDO] Successfully provisioned ${clientId} tier=${tier}`, JSON.stringify(info));
 		} catch (err: any) {

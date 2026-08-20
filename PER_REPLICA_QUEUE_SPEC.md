@@ -2,7 +2,7 @@
 
 **Status**: Production-grade — 53/57 e2e passing (4 test-expected-value bugs remaining), DDL/DML/DCL/TCL all verified  
 **Date**: 2026-07-28  
-**Updated**: 2026-07-30 — DDL direct path, consumer batch_size=100 max_wait_time_ms=0, D1 bottleneck identified  
+**Updated**: 2026-08-01 — WS DDL path via Router DO (shared `sendDdlToReplicas`); prior: 2026-07-30 DDL direct path, consumer batch_size=100 max_wait_time_ms=0, D1 bottleneck identified  
 **Author**: Miiglu LTD  
 **Depends on**: Phase A-D (complete), wal-agent, Go replicator sidecar  
 **Supersedes**: Shared `WAL_EVENTS_QUEUE` consumer fan-out  
@@ -28,11 +28,17 @@ Wal-agent → WS → Worker → WAL_EVENTS_QUEUE (shared)
 
 ```
 
-DDL path:
+DDL path (REST):
   handleQuery (primary DO)
     → Query D1 for active replicas (cached in DO memory post-migration)
     → For each with per-replica queue: sendQueueMessage REST API → per-replica queue
     → Legacy fallback: WAL_EVENTS_QUEUE (shared)
+
+DDL path (WebSocket, since 2026-08-01):
+  Router DO (WS_ROUTING_SPEC §6.9)
+    → QueryInspector decodes client→primary `Q`/`P` messages
+    → DDL_PATTERN match → replicateDdl() fire-and-forget (ctx.waitUntil)
+    → sendDdlToReplicas() → per-replica queue (or legacy shared queue)
 
 DML path:
   Wal-agent → WS → Worker handleWALIngest
@@ -49,6 +55,7 @@ Per-replica queue delivery:
 
 **Key design decisions:**
 - **DDL direct path**: `handleQuery` sends DDL directly to per-replica queues via REST API, bypassing the shared queue entirely. Eliminates DDL backlog behind transaction events.
+- **DDL over WebSocket**: since 2026-08-01 the Router DO intercepts DDL the same way (shared `src/replication.ts` `sendDdlToReplicas`); found during WS_ROUTING_SPEC testing that WS-issued DDL never reached replicas (`42P01`). See WS_ROUTING_SPEC §6.9.
 - **Shared queue stays as fallback**: Legacy replicas without per-replica queues still get DDL/DML via the shared queue. Removed DDL forwarding to per-replica-queue replicas from the shared queue handler to prevent double-delivery.
 - **Consumer type**: `type: "worker"` push consumer (CF Queue pushes to Worker's `queue()` handler) instead of `http_pull` polling. Eliminates alarm loop, DO-side REST API calls, and adaptive polling complexity.
 - **Per-replica isolation**: Each replica has its own queue resource with independent throughput, retry, and DLQ. No shared back-pressure.
@@ -676,6 +683,7 @@ Both read replicas and CDC consume from the same logical replication infrastruct
 | Double-delivery of DDL to per-replica-queue replicas | Duplicate DDL execution | Shared queue handler skips per-replica-queue replicas for DDL |
 | Test JSON encoding broken | SQL with `"` characters produced invalid JSON body | `query()` and `replica_query()` use Python `json.dumps` for encoding |
 | Multi-statement transactions across HTTP requests lost | BEGIN on one connection, COMMIT on another | Use single SQL string for transactions via HTTP; WebSocket bridge for persistent sessions |
+| DDL over WS never reaches replica (2026-08-01) | `CREATE TABLE` via WS then replica read → `42P01`; REST `/query` worked | Router DO `QueryInspector` + shared `replicateDdl` intercept `Q`/`P` DDL and send via per-replica queues (WS_ROUTING_SPEC §6.9); `ro` legs skipped |
 
 ### 10.6 Testing
 - [x] e2e-replica-full.sh — 27/27 passed (DML, DDL, bulk, JOIN, LSN)

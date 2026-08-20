@@ -23,7 +23,12 @@ type Config struct {
 	WorkerToken string
 	ReplicaID   string
 	PGConnStr   string
-	Publication string
+	// PGAdminConnStr is a plain (non-replication) connection string for administrative
+	// queries (slot cleanup, contention release, confirmed_flush_lsn, slot advance).
+	// pgx's extended query protocol is rejected on replication connections (08P01), so
+	// those queries MUST NOT use PGConnStr — otherwise every helper silently no-ops.
+	PGAdminConnStr string
+	Publication    string
 }
 
 func Load() (*Config, error) {
@@ -54,14 +59,19 @@ func Load() (*Config, error) {
 	postgresDB := first(os.Getenv("PGDATABASE"), "podgres")
 
 	connStr := fmt.Sprintf("postgres://%s:%s@%s:%s/%s?replication=database", user, pass, host, port, postgresDB)
+	// Plain connection for admin queries (slot cleanup, advance, confirmed_flush_lsn).
+	// Replication connections reject extended-protocol SQL (08P01), so these queries
+	// must never run on PGConnStr.
+	adminConnStr := fmt.Sprintf("postgres://%s:%s@%s:%s/%s", user, pass, host, port, postgresDB)
 
 	return &Config{
-		ClientID:    clientID,
-		WorkerURL:   workerURL,
-		WorkerToken: workerToken,
-		ReplicaID:   os.Getenv("PODGRES_REPLICA_ID"),
-		PGConnStr:   connStr,
-		Publication: publication,
+		ClientID:       clientID,
+		WorkerURL:      workerURL,
+		WorkerToken:    workerToken,
+		ReplicaID:      os.Getenv("PODGRES_REPLICA_ID"),
+		PGConnStr:      connStr,
+		PGAdminConnStr: adminConnStr,
+		Publication:    publication,
 	}, nil
 }
 

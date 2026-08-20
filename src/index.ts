@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import type { Env } from './types';
-import type { MessageBatch } from '@cloudflare/workers-types';
+import type { MessageBatch, ExecutionContext } from '@cloudflare/workers-types';
 import { PodgresDO } from './do/PodgresDO';
 import { PodgresRouterDO } from './do/PodgresRouterDO';
 import {
@@ -12,6 +12,7 @@ import {
 	PodgresSandboxEnterprise,
 } from './do/PodgresSandbox';
 import { getSandboxStub, getSandboxNamespace, sendQueueMessage } from './helpers';
+import { triggerReplicaRebuild } from './rebuild';
 import { createDb, eq, and, replicas, replicaState } from '../db';
 import databaseRoutes from './routes/databases';
 import adminRoutes from './routes/admin';
@@ -214,11 +215,145 @@ async function handleWALIngest(request: Request, env: Env): Promise<Response> {
 	return new Response(null, { status: 101, webSocket: client });
 }
 
+/**
+ * Fix C (WAL_AGENT_RELIABILITY_SPEC): durable resume position for the wal-agent.
+ *
+ * Returns the minimum applied_lsn across all replicas of a client (the most-behind
+ * replica defines the required retention point). The publisher combines this with the
+ * slot's confirmed_flush_lsn before START_REPLICATION so a recreated slot never
+ * silently skips events the replicas have not applied.
+ *
+ * AUTH: same as /wal — Bearer API key validated against the primary DO /auth.
+ */
+async function handleResumeLSN(request: Request, env: Env): Promise<Response> {
+	const url = new URL(request.url);
+	const match = url.pathname.match(/^\/v1\/databases\/([^/]+)\/wal\/resume-lsn$/);
+	if (!match) {
+		return new Response('not found', { status: 404 });
+	}
+	const clientId = match[1];
+
+	const auth = request.headers.get('Authorization') || '';
+	const token = auth.replace(/^Bearer\s+/i, '').trim();
+	if (!token) {
+		return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401, headers: { 'Content-Type': 'application/json' } });
+	}
+
+	try {
+		const { stub } = await getSandboxStub(env, clientId);
+		const authResp = await stub.fetch('http://do/auth', {
+			method: 'GET',
+			headers: { Authorization: `Bearer ${token}` },
+		});
+		if (!authResp.ok) {
+			return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401, headers: { 'Content-Type': 'application/json' } });
+		}
+	} catch (err: any) {
+		return new Response(JSON.stringify({ error: `auth error: ${err.message}` }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+	}
+
+	try {
+		const db = createDb(env.DB);
+		const rows = await db.select({ appliedLsn: replicaState.appliedLsn })
+			.from(replicaState)
+			.where(eq(replicaState.clientId, clientId));
+
+		let resumeLsn = '0/0';
+		for (const row of rows) {
+			if (compareLsn(row.appliedLsn, resumeLsn) < 0) {
+				resumeLsn = row.appliedLsn;
+			}
+		}
+		console.log(`[resume-lsn] clientId=${clientId} replicas=${rows.length} resumeLsn=${resumeLsn}`);
+		return new Response(JSON.stringify({ resumeLsn, replicas: rows.length }), {
+			status: 200,
+			headers: { 'Content-Type': 'application/json' },
+		});
+	} catch (err: any) {
+		console.error(`[resume-lsn] error for ${clientId}: ${err.message}`);
+		return new Response(JSON.stringify({ error: err.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+	}
+}
+
+/**
+ * Fix E (WAL_AGENT_RELIABILITY_SPEC): primary slot resume position lost (58P01) →
+ * every replica of this client has an unrecoverable data gap. Marks them `broken` so
+ * they are rebuilt from a fresh backup instead of silently serving stale data.
+ * AUTH: same as /wal — Bearer API key validated against the primary DO /auth.
+ */
+async function handleGapNotify(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+	const url = new URL(request.url);
+	const match = url.pathname.match(/^\/v1\/databases\/([^/]+)\/wal\/gap$/);
+	if (!match) {
+		return new Response('not found', { status: 404 });
+	}
+	const clientId = match[1];
+
+	const auth = request.headers.get('Authorization') || '';
+	const token = auth.replace(/^Bearer\s+/i, '').trim();
+	if (!token) {
+		return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401, headers: { 'Content-Type': 'application/json' } });
+	}
+
+	try {
+		const { stub } = await getSandboxStub(env, clientId);
+		const authResp = await stub.fetch('http://do/auth', {
+			method: 'GET',
+			headers: { Authorization: `Bearer ${token}` },
+		});
+		if (!authResp.ok) {
+			return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401, headers: { 'Content-Type': 'application/json' } });
+		}
+	} catch (err: any) {
+		return new Response(JSON.stringify({ error: `auth error: ${err.message}` }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+	}
+
+	try {
+		const db = createDb(env.DB);
+		const now = Math.floor(Date.now() / 1000);
+		const updated = await db.update(replicas)
+			.set({ status: 'broken', updatedAt: now })
+			.where(and(eq(replicas.clientId, clientId), eq(replicas.status, 'active')));
+		const affected = updated.meta.changes || 0;
+		console.log(`[wal-gap] clientId=${clientId} replicas marked broken: ${affected}`);
+
+		// Event-driven auto-rebuild (Fix E): the gap notification IS the trigger — fire
+		// the rebuild immediately for every replica just marked broken, not on a poll.
+		// Each triggerReplicaRebuild claim is atomic, so concurrent calls (read path)
+		// never double-rebuild. waitUntil keeps the response fast for the wal-agent.
+		if (affected > 0) {
+			const rows = await db.select({ replicaId: replicas.replicaId, tier: replicas.tier })
+				.from(replicas)
+				.where(and(eq(replicas.clientId, clientId), eq(replicas.status, 'broken')));
+			for (const r of rows) {
+				ctx.waitUntil(
+					triggerReplicaRebuild(env, clientId, { replicaId: r.replicaId, tier: r.tier })
+						.then((result) => console.log(`[wal-gap] auto-rebuild ${r.replicaId}: ${result.ok ? 'ok' : result.skipped ? 'skipped' : `failed: ${result.error}`}`))
+						.catch((err: any) => console.error(`[wal-gap] auto-rebuild ${r.replicaId} error: ${err.message}`)),
+				);
+			}
+		}
+		return new Response(JSON.stringify({ ok: true, broken: affected }), {
+			status: 200,
+			headers: { 'Content-Type': 'application/json' },
+		});
+	} catch (err: any) {
+		console.error(`[wal-gap] error for ${clientId}: ${err.message}`);
+		return new Response(JSON.stringify({ error: err.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+	}
+}
+
 export default {
-	async fetch(request: Request, env: Env) {
+	async fetch(request: Request, env: Env, ctx: ExecutionContext) {
 		const url = new URL(request.url);
 		if (url.pathname.match(/^\/v1\/databases\/[^/]+\/wal$/)) {
 			return handleWALIngest(request, env);
+		}
+		if (url.pathname.match(/^\/v1\/databases\/[^/]+\/wal\/resume-lsn$/)) {
+			return handleResumeLSN(request, env);
+		}
+		if (url.pathname.match(/^\/v1\/databases\/[^/]+\/wal\/gap$/)) {
+			return handleGapNotify(request, env, ctx);
 		}
 		if (url.pathname === '/admin/wal-debug' && request.method === 'POST') {
 			const body = await request.json().catch(() => ({})) as { clientId?: string };
@@ -278,6 +413,16 @@ export default {
 	async queue(batch: MessageBatch, env: Env) {
 		const queueName = batch.queue;
 		const isPerReplica = queueName?.startsWith('wal-');
+
+		// DLQ observability: WAL events that exhausted their retry budget must never
+		// vanish silently — log every overflow with its payload shape for ops triage.
+		if (queueName === 'podgres-wal-dlq') {
+			for (const msg of batch.messages) {
+				console.error(`[wal-dlq] overflow message: queue=${queueName} ts=${msg.timestamp} body=${JSON.stringify(msg.body).slice(0, 500)}`);
+				msg.ack();
+			}
+			return;
+		}
 
 		if (isPerReplica) {
 			for (const msg of batch.messages) {

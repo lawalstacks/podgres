@@ -56,10 +56,35 @@ import * as schema from './schema';
 
 const pool = new Pool({
   connectionString: process.env.PODGRES_URL!,
+  options: process.env.PODGRES_MODE === 'ro' ? '-c default_transaction_read_only=on'
+    : process.env.PODGRES_MODE === 'wo' ? '-c podgres.write_only=on'
+    : undefined,
   max: 5,               // Max connections in pool
   idleTimeoutMillis: 30000,  // Close idle connections after 30s
   connectionTimeoutMillis: 10000,  // Timeout on new connection after 10s
 });
+
+// Router mode pools (WS_ROUTING_SPEC §4.3). Same config as the main pool plus
+// the startup `options` that pins the connection: `ro` → replica
+// (default_transaction_read_only=on), `wo` → primary (podgres.write_only=on),
+// `rw` → default (no options).
+const MODE_OPTIONS: Record<string, string | undefined> = {
+  rw: undefined,
+  ro: '-c default_transaction_read_only=on',
+  wo: '-c podgres.write_only=on',
+};
+
+const modePools: Record<string, Pool> = {};
+
+export function getModePool(mode: string): Pool {
+  if (!modePools[mode]) {
+    modePools[mode] = new Pool({
+      connectionString: process.env.PODGRES_URL!,
+      options: MODE_OPTIONS[mode],
+    });
+  }
+  return modePools[mode];
+}
 
 export const db = drizzle({ client: pool, schema });
 

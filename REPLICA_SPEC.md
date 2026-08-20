@@ -2,10 +2,11 @@
 
 **Status**: Production-grade ✅ — 53/57 production e2e passing, DDL/DML/DCL/TCL verified, per-replica queues with push consumer  
 **Date**: 2026-07-25  
-**Updated**: 2026-07-30 — DDL direct path, per-replica queue consumer tuned, 8 bugs fixed total, production test at 53/57  
+**Updated**: 2026-08-01 — WS DDL replication gap found + fixed (Router DO shares `src/replication.ts` with REST); DML stall diagnosed → fix plan in `WAL_AGENT_RELIABILITY_SPEC.md` (A–E + keep-alive, pending); prior: 2026-07-30 DDL direct path, per-replica queue consumer tuned, 8 bugs fixed total, production test at 53/57  
 **Author**: Miiglu LTD  
 **Related Phases**: Phase 6 (Read Replicas), Phase 8 (WAL CDC foundation)  
-**Research companion**: `REPLICATION_RESEARCH_REPORT.md`
+**Research companion**: `REPLICATION_RESEARCH_REPORT.md`  
+**Open follow-up**: [`WAL_AGENT_RELIABILITY_SPEC.md`](./WAL_AGENT_RELIABILITY_SPEC.md) — live diagnosis + fix plan for the DML stall (two wal-agents → 55006, slot/WAL loss on restore, no backfill, sequence desync)
 
 ---
 
@@ -315,6 +316,23 @@ CLI sends same migration to each replica DO → applies DDL
     ↓
 Replication resumes
 ```
+
+**Runtime interception (as built):** the WAL stream cannot carry DDL — the wal-agent
+decoder emits DML change types only (`INSERT`/`UPDATE`/`DELETE`/`TRUNCATE`,
+`wal-agent/internal/decoder/decoder.go:13`). Schema DDL issued by a client is instead
+intercepted at the query layer and forwarded to every active replica's per-replica queue
+(or the legacy `WAL_EVENTS_QUEUE`). This interception now happens on **both transports**:
+
+- **REST** — `PodgresSandbox.handleQuery` (the original path; `PER_REPLICA_QUEUE_SPEC.md` §1.2).
+- **WebSocket** — the Router DO (`WS_ROUTING_SPEC.md` §6.9, shipped 2026-08-01). Discovery
+  from live testing: WS-issued `CREATE TABLE` never reached replicas (`42P01` on replica
+  read) because interception existed only in `handleQuery`. The router now inspects
+  client→primary `Q`/`P` messages with `QueryInspector` and fire-and-forget replicates DDL.
+
+Both paths share `src/replication.ts` (`DDL_PATTERN` =
+`/^\s*(CREATE|ALTER|DROP|TRUNCATE|COMMENT|GRANT|REVOKE)\b/i`, `sendDdlToReplicas`,
+`replicateDdl`) so the two transports cannot drift. DDL over an `ro` WS connection is **not**
+replicated (it always fails at the read-only replica, so replicating it would be wrong).
 
 **Rules:**
 - Migrations should be backward-compatible and additive.
@@ -769,6 +787,8 @@ Both read replicas and CDC consume from the same logical replication infrastruct
 | 2026-07-30 | Bugfix: `query()` JSON encoding broken for SQL with `"` chars — uses Python `json.dumps` now |
 | 2026-07-30 | e2e-replica-production.sh: 53/57 — production scenario with 15 steps (transactions, complex aggregations, VIEW, JSONB, indexes, TRUNCATE, data types, batch) |
 | 2026-07-30 | Identified: D1 replica routing bottleneck — `handleWALIngest` queries D1 per event. Fix: cache in DO memory post-migration |
+| 2026-08-01 | WS DDL replication gap found + fixed: DDL interception was REST-only (`handleQuery`); Router DO now replicates DDL over WS via shared `src/replication.ts` (§7, WS_ROUTING_SPEC §6.9) |
+| 2026-08-01 | DML stall diagnosed live (two wal-agents fighting a slot → 55006 loop; slot/WAL loss after restore; no backfill; sequence desync). Fix plan A–E + keep-alive documented in [`WAL_AGENT_RELIABILITY_SPEC.md`](./WAL_AGENT_RELIABILITY_SPEC.md) — §9.1/9.2, §10, §11.1/11.2 remain unimplemented until those fixes ship |
 
 ---
 
