@@ -3,7 +3,7 @@ import type { DurableObjectState } from '@cloudflare/workers-types';
 import type { Env, Region, Tier } from '../types';
 import { TIERS } from '../types';
 import { classifyQuery, writeQueryMetric } from '../metrics';
-import { recordUsageDirect, getUsageSummary, recordComputeSession, canRunQuery, recordStorageUsage } from '../billing';
+import { recordUsageDirect, getUsageSummary, getUptimeSummary, recordComputeSession, canRunQuery, recordStorageUsage } from '../billing';
 import { createDb, eq, and, databases, replicas, replicaState } from '../../db';
 import { getSandboxNamespace } from '../helpers';
 import { sendDdlToReplicas } from '../replication';
@@ -258,8 +258,17 @@ export class PodgresSandboxBase extends Sandbox {
 			// instance; idempotent. Never blocks the wal-agent/warm-start paths.
 			await this.reconcileRebuildState();
 
+			// Lightweight liveness probe — storage-read only, never boots Postgres.
+			if (url.pathname === '/ping' && request.method === 'GET') {
+				const [state, lastSeenAt] = await Promise.all([
+					this.doState.storage.get<string>('runtime_state'),
+					this.doState.storage.get<number>('last_seen_at'),
+				]);
+				return Response.json({ state: state ?? null, last_seen_at: lastSeenAt ?? null });
+			}
+
 			// Ensure WAL agent is running on primaries (survives DO cold starts)
-			if (!url.pathname.startsWith('/status') && !url.pathname.startsWith('/provision') && !url.pathname.startsWith('/stop') && !url.pathname.startsWith('/destroy') && !url.pathname.startsWith('/admin') && !url.pathname.startsWith('/health')) {
+			if (!url.pathname.startsWith('/status') && !url.pathname.startsWith('/ping') && !url.pathname.startsWith('/provision') && !url.pathname.startsWith('/stop') && !url.pathname.startsWith('/destroy') && !url.pathname.startsWith('/admin') && !url.pathname.startsWith('/health')) {
 				const config = await this.doState.storage.get<any>('provision_config');
 				const result = await this.doState.storage.get<any>('provision_result');
 				if (config && config.mode !== 'replica' && config.clientId && result?.apiKey && result?.dbPassword) {
@@ -313,6 +322,18 @@ export class PodgresSandboxBase extends Sandbox {
 				return Response.json({ ...base, rebuildInProgress: rebuildState === 'rebuilding' });
 			}
 
+			if (url.pathname === '/backups' && request.method === 'GET') {
+				const authErr = await this.validateRequestKey(request);
+				if (authErr) return authErr;
+				return await this.handleBackupList();
+			}
+
+			if (url.pathname === '/backup/download' && request.method === 'GET') {
+				const authErr = await this.validateRequestKey(request);
+				if (authErr) return authErr;
+				return await this.handleBackupDownload(url);
+			}
+
 			if (url.pathname === '/backup' && request.method === 'POST') {
 				const provisionConfig = await this.doState.storage.get<any>('provision_config');
 				const clientId = provisionConfig?.clientId;
@@ -320,25 +341,50 @@ export class PodgresSandboxBase extends Sandbox {
 				if (!clientId || isReplica) {
 					return Response.json({ error: 'Backup only supported on primary databases' }, { status: 400 });
 				}
-				// pgBackRest refuses to back up a cluster still in recovery ([056] unable
-				// to find primary cluster). ensurePostgres waits out WAL replay / force-
-				// promotes so the backup always runs against a true primary.
 				try {
 					await this.ensurePostgres(clientId);
 				} catch (err: any) {
 					console.error(`[PodgresSandbox] backup ensurePostgres failed: ${err.message}`);
 					return Response.json({ error: `PG not ready for backup: ${err.message}` }, { status: 500 });
 				}
-				await this.setupPgBackRestConfig(clientId);
-				const bp = await this.exec(`su postgres -c 'pgbackrest --stanza=podgres --type=diff backup'`);
-				if (bp.exitCode !== 0) {
-					const err = (bp.stderr || bp.stdout || 'unknown').trim();
-					console.error(`[PodgresSandbox] pre-replica backup failed: ${err}`);
-					return Response.json({ error: `Backup failed: ${err}` }, { status: 500 });
+				const dbUser = provisionConfig?.user || 'podgres';
+				const label = `backup-${Date.now()}`;
+				const tmpPath = `/tmp/${label}.tar`;
+				const r2Key = `backups/${clientId}/${label}.tar`;
+				const dump = await this.exec(
+					`su - postgres -c "pg_dump -h 127.0.0.1 -p ${PG_PORT} -U ${dbUser} -d ${dbUser} --inserts --no-owner --no-privileges -f '${tmpPath}'"`,
+				);
+				if (dump.exitCode !== 0) {
+					return Response.json({ error: `pg_dump failed: ${dump.stderr || dump.stdout}` }, { status: 500 });
 				}
-				console.log(`[PodgresSandbox] pre-replica backup ok for ${clientId}`);
-				return Response.json({ status: 'backup_ok' });
+				const sizeResult = await this.exec(`stat -c%s '${tmpPath}'`);
+				const sizeBytes = parseInt(sizeResult.stdout.trim(), 10) || 0;
+				const sizeMB = Math.round((sizeBytes / (1024 * 1024)) * 10) / 10;
+				const fileResult = await this.readFile(tmpPath, { encoding: 'none' });
+				const reader = fileResult.content.getReader();
+				const chunks: Uint8Array[] = [];
+				let totalLen = 0;
+				while (true) {
+					const { done, value } = await reader.read();
+					if (done) break;
+					chunks.push(value);
+					totalLen += value.length;
+				}
+				const buf = new Uint8Array(totalLen);
+				let off = 0;
+				for (const chunk of chunks) {
+					buf.set(chunk, off);
+					off += chunk.length;
+				}
+				const env = this.env as Env;
+				await env.BRANCHES.put(r2Key, buf as any, {
+					httpMetadata: { contentType: 'text/plain' },
+				});
+				await this.exec(`rm -f '${tmpPath}'`).catch(() => {});
+				return Response.json({ label, sizeMB, r2Key });
 			}
+
+
 
 			if (url.pathname === '/stop' && request.method === 'POST') {
 				const provisionConfig = await this.doState.storage.get<any>('provision_config');
@@ -351,6 +397,7 @@ export class PodgresSandboxBase extends Sandbox {
 						await this.doState.storage.put('last_backup_at', Date.now());
 					}
 				}
+				await this.doState.storage.put('runtime_state', 'stopped');
 				await this.doState.storage.deleteAlarm();
 				const r = Response.json({ status: 'stopped' });
 				this.doState.waitUntil(this.destroy());
@@ -365,6 +412,22 @@ export class PodgresSandboxBase extends Sandbox {
 				const authErr = await this.validateRequestKey(request);
 				if (authErr) return authErr;
 				return await this.handleQuery(request);
+			}
+
+			if (url.pathname === '/schema' && request.method === 'GET') {
+				return await this.handleGetSchema();
+			}
+
+			if (url.pathname === '/schema/refresh' && request.method === 'POST') {
+				const authErr = await this.validateRequestKey(request);
+				if (authErr) return authErr;
+				return await this.handleRefreshSchema();
+			}
+
+			if (url.pathname === '/pitr-restore' && request.method === 'POST') {
+				const authErr = await this.validateRequestKey(request);
+				if (authErr) return authErr;
+				return await this.handlePitrRestore(request);
 			}
 
 			if (url.pathname === '/api-keys' && request.method === 'POST') {
@@ -410,6 +473,12 @@ export class PodgresSandboxBase extends Sandbox {
 				const authErr = await this.validateRequestKey(request);
 				if (authErr) return authErr;
 				return await this.handleBranch(request);
+			}
+
+			if (url.pathname === '/pitr-branch' && request.method === 'POST') {
+				const authErr = await this.validateRequestKey(request);
+				if (authErr) return authErr;
+				return await this.handlePitrBranch(request);
 			}
 
 			if (url.pathname === '/auth' && request.method === 'GET') {
@@ -666,7 +735,7 @@ export class PodgresSandboxBase extends Sandbox {
 
 	private async createQueryUser(password: string): Promise<{ user: string; password: string }> {
 		const user = 'podgres';
-		const sql = `CREATE USER ${user} WITH SUPERUSER PASSWORD '${password}';\nCREATE DATABASE ${user} OWNER ${user};\nGRANT ALL PRIVILEGES ON DATABASE ${user} TO ${user};\nALTER USER ${user} SET search_path TO public, pg_stat_statements_schema;\n`;
+		const sql = `CREATE USER ${user} WITH SUPERUSER PASSWORD '${password}';\nCREATE DATABASE ${user} OWNER ${user};\nGRANT ALL PRIVILEGES ON DATABASE ${user} TO ${user};\nALTER USER ${user} SET search_path TO public, podgres_stats;\n`;
 		await this.writeFile('/tmp/init.sql', sql);
 		await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -f /tmp/init.sql"`);
 		await this.writeFile('/etc/pgbouncer/userlist.txt', `"${user}" "${password}"`);
@@ -950,7 +1019,7 @@ export class PodgresSandboxBase extends Sandbox {
 			if (!hasBackup) {
 				await this.createQueryUser(dbPassword);
 				await this.createPublication();
-		await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -c 'CREATE SCHEMA IF NOT EXISTS pg_stat_statements_schema; CREATE EXTENSION IF NOT EXISTS pg_stat_statements SCHEMA pg_stat_statements_schema;'"`);
+		await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -c 'CREATE SCHEMA IF NOT EXISTS podgres_stats; CREATE EXTENSION IF NOT EXISTS pg_stat_statements SCHEMA podgres_stats;'"`);
 
 				// Create stanza (must be done before first backup)
 				const stanzaResult = await this.exec(`su postgres -c 'pgbackrest --stanza=podgres stanza-create'`);
@@ -1360,7 +1429,7 @@ END $$;`;
 			}
 		}
 
-		await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -c 'CREATE SCHEMA IF NOT EXISTS pg_stat_statements_schema; CREATE EXTENSION IF NOT EXISTS pg_stat_statements SCHEMA pg_stat_statements_schema;'"`);
+		await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d podgres -c 'CREATE SCHEMA IF NOT EXISTS podgres_stats; CREATE EXTENSION IF NOT EXISTS pg_stat_statements SCHEMA podgres_stats;'"`);
 
 		// Fix D (WAL_AGENT_RELIABILITY_SPEC): after every restore, sequences restored from
 		// backup can lag max(id) of their owning table (e.g. users_id_seq.last_value <
@@ -1419,6 +1488,34 @@ END $$;`;
 			);
 			// Push consumer handles queue delivery — no polling needed
 		}
+
+		// Runtime is up — record liveness for status derivation (best-effort).
+		await this.markRuntimeAlive();
+	}
+
+	/** Throttled liveness write — storage puts are cheap but not free. */
+	private async markRuntimeAlive(): Promise<void> {
+		try {
+			const now = Date.now();
+			const last = (await this.doState.storage.get<number>('last_seen_at')) ?? 0;
+			if (now - last > 60_000) {
+				await this.doState.storage.put('last_seen_at', now);
+			}
+			const state = await this.doState.storage.get<string>('runtime_state');
+			if (state !== 'running') {
+				await this.doState.storage.put('runtime_state', 'running');
+				// Wake transition: reflect truth in D1 so the dashboard badge heals.
+				const result = await this.doState.storage.get<any>('provision_result');
+				const cid = (result?.clientId as string) ?? (this.doState.id as any)?.name;
+				if (cid) {
+					(this.env as Env).DB.prepare('UPDATE databases SET status = ? WHERE client_id = ?')
+						.bind('active', cid)
+						.run().catch(() => {});
+				}
+			}
+		} catch {
+			// best-effort
+		}
 	}
 
 	private async validateRequestKey(request: Request): Promise<Response | null> {
@@ -1475,23 +1572,202 @@ END $$;`;
 		return Response.json({ status: 'deleted', keyId });
 	}
 
+	/**
+	 * Internal/infrastructure SQL fingerprints. These are DO probes, setup and
+	 * maintenance statements — never user workload — so they must not pollute
+	 * the customer-facing query statistics.
+	 */
+	private static readonly INTERNAL_QUERY_PATTERNS: readonly string[] = [
+		'podgres_stats.pg_stat_statements',            // the collector itself
+		'pg_is_in_recovery',                           // cold-start / rw probes
+		'pg_promote',
+		'pg_replication_slots',                        // wal-agent slot checks
+		'pg_drop_replication_slot',
+		'CREATE PUBLICATION',
+		'DROP PUBLICATION',
+		'ALTER PUBLICATION',
+		'CREATE TABLE IF NOT EXISTS podgres_replica_state',
+		'declare r record',                            // repairSequences DO blocks
+		'setval(',                                     // sequence repair EXECUTE
+		'CREATE SCHEMA IF NOT EXISTS podgres_stats',   // extension bootstrap
+		'CREATE EXTENSION IF NOT EXISTS pg_stat_statements',
+		'information_schema.tables WHERE table_schema', // table-count endpoint
+		'pg_database_size(current_database())',
+		'sum(numbackends) FROM pg_stat_database',       // usage probes
+		'datname, numbackends FROM pg_stat_database',
+		"current_setting('max_connections')",
+		// pgBackRest / WAL infrastructure
+		'pg_switch_wal()',                             // WAL archive switch
+		'pg_backup_start',                             // pgBackRest backup lifecycle
+		'pg_backup_stop',
+		'pg_walfile_name',                             // WAL segment lookup
+		'pg_catalog.pg_start_backup',
+		'pg_catalog.pg_stop_backup',
+		// Drizzle ORM / client library introspection
+		'information_schema.columns',
+		'information_schema.key_column_usage',
+		'information_schema.table_constraints',
+		'pg_catalog.pg_description',
+		'pg_catalog.pg_proc',
+		'pg_catalog.pg_cast',
+		'pg_catalog.pg_transform',
+		'pg_catalog.pg_namespace',
+		'pg_catalog.pg_init_privs',
+		'pg_catalog.pg_depend',
+		// pg_stat_statements self-referential queries
+		'FROM podgres_stats.pg_stat_statements',
+		'pg_stat_statements_reset',
+	];
+
+	private isInternalQuery(sql: string): boolean {
+		const lower = sql.toLowerCase();
+		return PodgresSandboxBase.INTERNAL_QUERY_PATTERNS.some((p) => lower.includes(p.toLowerCase()));
+	}
+
 	private async refreshPgStatStatements(clientId: string, db: string): Promise<void> {
 		try {
-			const file = JSON.stringify({ sql: "SELECT queryid, query, calls, round(mean_exec_time::numeric, 2) AS mean_ms, round(total_exec_time::numeric, 2) AS total_ms, rows, round(shared_blks_hit::numeric / nullif(shared_blks_hit + shared_blks_read, 0) * 100, 1) AS cache_hit_pct, round(min_exec_time::numeric, 2) AS min_ms, round(max_exec_time::numeric, 2) AS max_ms FROM pg_stat_statements_schema.pg_stat_statements ORDER BY mean_exec_time DESC LIMIT 25", params: [] });
+			const file = JSON.stringify({ sql: "SELECT queryid, query, calls, round(mean_exec_time::numeric, 2) AS mean_ms, round(total_exec_time::numeric, 2) AS total_ms, rows, round(shared_blks_hit::numeric / nullif(shared_blks_hit + shared_blks_read, 0) * 100, 1) AS cache_hit_pct, round(min_exec_time::numeric, 2) AS min_ms, round(max_exec_time::numeric, 2) AS max_ms FROM podgres_stats.pg_stat_statements ORDER BY mean_exec_time DESC LIMIT 100", params: [] });
 			const path = '/tmp/pg_stat_metrics.json';
 			await this.writeFile(path, file);
 			const res = await this.exec(`/usr/local/bin/sql-bridge -file ${path} -db ${db} -timeout 10`);
-			if (res.exitCode !== 0) return;
+			if (res.exitCode !== 0) {
+				console.error(`[pg-stat-refresh] ${clientId} db=${db} exitCode=${res.exitCode} stdout=${res.stdout?.slice(0, 300)} stderr=${(res as any).stderr?.slice(0, 300) || 'n/a'}`);
+				return;
+			}
 			const data = JSON.parse(res.stdout.trim());
+			const allRows: any[] = data.rows ?? [];
+			const lower = (r: any) => String(r.query ?? '').toLowerCase();
+			const userRows = allRows.filter((r) =>
+				!PodgresSandboxBase.INTERNAL_QUERY_PATTERNS.some((p) => lower(r).includes(p.toLowerCase()))
+			);
+			userRows.sort((a, b) => (b.total_ms ?? b.mean_ms ?? 0) - (a.total_ms ?? a.mean_ms ?? 0));
+			const topRows = userRows.slice(0, 25);
 			const env = this.env as Env;
-			await env.ARCHIVE.put(`clients/${clientId}/pg_stat_cache.json`, JSON.stringify({ rows: data.rows ?? [], collectedAt: Date.now() }));
-		} catch {
-			// best-effort
+
+			// ── Append-only history: diff vs cumulative baseline → hourly delta file ──
+			try {
+				const baseKey = `clients/${clientId}/pg_stat/base.json`;
+				const baseObj = await env.ARCHIVE.get(baseKey);
+				const base: any = baseObj ? await baseObj.json() : { stats: {}, texts: {} };
+				const stats: Record<string, any> = base.stats ?? {};
+				const texts: Record<string, string> = base.texts ?? {};
+
+				const deltas: any[] = [];
+				for (const r of topRows) {
+					const qid = String(r.queryid);
+					const prev = stats[qid] ?? { calls: 0, total_ms: 0, rows: 0 };
+					const dCalls = Math.max((r.calls ?? 0) - (prev.calls ?? 0), 0);
+					const dMs = Math.max(Math.round(((r.total_ms ?? 0) - (prev.total_ms ?? 0)) * 100) / 100, 0);
+					const dRows = Math.max((r.rows ?? 0) - (prev.rows ?? 0), 0);
+					stats[qid] = { calls: r.calls ?? 0, total_ms: r.total_ms ?? 0, rows: r.rows ?? 0 };
+					if (!texts[qid] && r.query) texts[qid] = r.query;
+					if (dCalls === 0 && dMs === 0) continue; // idle fingerprint this cycle
+					deltas.push({ queryid: qid, query: texts[qid] ?? r.query ?? '', calls: dCalls, total_ms: dMs, rows: dRows });
+				}
+
+				const hourKey = new Date().toISOString().slice(0, 13); // "2026-08-23T04"
+				const hKeyName = `clients/${clientId}/pg_stat/h/${hourKey}.json`;
+				const hObj = await env.ARCHIVE.get(hKeyName);
+				let merged = deltas;
+				if (hObj) {
+					const prior: any[] = await hObj.json();
+					const byId = new Map<string, any>(prior.map((d) => [String(d.queryid), { ...d }]));
+					for (const d of deltas) {
+						const e = byId.get(String(d.queryid));
+						if (e) {
+							e.calls += d.calls;
+							e.total_ms = Math.round((e.total_ms + d.total_ms) * 100) / 100;
+							e.rows += d.rows;
+							if (!e.query && d.query) e.query = d.query;
+						} else {
+							byId.set(String(d.queryid), { ...d });
+						}
+					}
+					merged = [...byId.values()];
+				}
+
+				await Promise.all([
+					env.ARCHIVE.put(hKeyName, JSON.stringify(merged)),
+					env.ARCHIVE.put(baseKey, JSON.stringify({ stats, texts, collectedAt: Date.now() })),
+				]);
+			} catch (histErr: any) {
+				console.error(`[pg-stat-history] ${clientId} append failed: ${histErr.message}`);
+			}
+
+			// Legacy flat cache — metrics endpoint fallback (cumulative snapshot)
+			await env.ARCHIVE.put(`clients/${clientId}/pg_stat_cache.json`, JSON.stringify({ rows: topRows, collectedAt: Date.now() }));
+			console.log(`[pg-stat-refresh] ${clientId} db=${db} cached ${topRows.length} user statements (${allRows.length - userRows.length} internal filtered of ${allRows.length})`);
+		} catch (e: any) {
+			console.error(`[pg-stat-refresh] ${clientId} error: ${e.message}`);
+		}
+	}
+
+	/**
+	 * List backups from BRANCHES R2 (pg_dump files). Read-only — no DO data
+	 * processing needed, just object metadata.
+	 */
+	private async handleBackupList(): Promise<Response> {
+		try {
+			const provisionConfig = await this.doState.storage.get<any>('provision_config');
+			const clientId = provisionConfig?.clientId;
+			if (!clientId) return Response.json({ error: 'Not provisioned' }, { status: 400 });
+			const isReplica = provisionConfig?.mode === 'replica';
+			if (isReplica) return Response.json({ backups: [] });
+
+			const env = this.env as Env;
+			const prefix = `backups/${clientId}/`;
+			const listed = await env.BRANCHES.list({ prefix, limit: 100 });
+			const rows = (listed.objects ?? []).map((obj: any) => {
+				const filename = obj.key.slice(prefix.length);
+				const label = filename.replace(/\.tar$/, '');
+				const sizeBytes = obj.size ?? 0;
+				return {
+					label,
+					type: 'full' as const,
+					startedAt: obj.uploaded ?? null,
+					durationSec: null,
+					sizeMB: Math.round((sizeBytes / (1024 * 1024)) * 10) / 10,
+					r2Key: obj.key,
+				};
+			}).sort((a: any, b: any) => (b.startedAt ?? '').localeCompare(a.startedAt ?? ''));
+			return Response.json({ backups: rows });
+		} catch (e: any) {
+			return Response.json({ backups: [] });
 		}
 	}
 
 	private getDbPassword(result: any): string {
 		return result.dbPassword || result.apiKey || '';
+	}
+
+	/**
+	 * Download a backup directly from BRANCHES R2. No pgBackRest needed —
+	 * the file is a plain pg_dump tar stored as a single R2 object.
+	 */
+	private async handleBackupDownload(url: URL): Promise<Response> {
+		try {
+			const provisionConfig = await this.doState.storage.get<any>('provision_config');
+			const clientId = provisionConfig?.clientId;
+			if (!clientId) return Response.json({ error: 'Not provisioned' }, { status: 400 });
+
+			const label = url.searchParams.get('label');
+			if (!label) return Response.json({ error: 'label query param required' }, { status: 400 });
+
+			const env = this.env as Env;
+			const r2Key = `backups/${clientId}/${label}.tar`;
+			const obj = await env.BRANCHES.get(r2Key);
+			if (!obj) return Response.json({ error: 'Backup not found' }, { status: 404 });
+
+			return new Response(obj.body as any, {
+				headers: {
+					'Content-Type': 'application/octet-stream',
+					'Content-Disposition': `attachment; filename="${label}.dump"`,
+					'Content-Length': String(obj.size),
+				},
+			});
+		} catch (e: any) {
+			return Response.json({ error: e.message }, { status: 500 });
+		}
 	}
 
 	private async handlePrepareWS(request: Request): Promise<Response> {
@@ -1624,6 +1900,7 @@ END $$;`;
 
 		const db = result.user || 'podgres';
 		const queryType = classifyQuery(sql);
+		const isInternal = this.isInternalQuery(sql);
 
 		if (isReplica && (queryType === 'write' || queryType === 'multi')) {
 			return Response.json({ error: 'Read-only replica: write queries are not allowed' }, { status: 403 });
@@ -1652,7 +1929,9 @@ END $$;`;
 			const durationMs = Math.round(performance.now() - bridgeStart);
 
 			if (res.exitCode !== 0) {
-				writeQueryMetric(this.env as any, clientId, this.tier, 'error', durationMs, 0, sql);
+				if (!isInternal) {
+					writeQueryMetric(this.env as any, clientId, this.tier, 'error', durationMs, 0, sql);
+				}
 				this.doState.waitUntil(
 					recordUsageDirect((this.env as Env).DB, billingClientId, this.tier, durationMs, 'error', 0)
 				);
@@ -1661,7 +1940,9 @@ END $$;`;
 
 			const parsed = JSON.parse(res.stdout.trim());
 			const rowCount = parsed.rowCount ?? parsed.rows?.length ?? 0;
-			writeQueryMetric(this.env as any, clientId, this.tier, queryType, durationMs, rowCount, sql);
+			if (!isInternal) {
+				writeQueryMetric(this.env as any, clientId, this.tier, queryType, durationMs, rowCount, sql);
+			}
 			this.doState.waitUntil(
 				recordUsageDirect((this.env as Env).DB, billingClientId, this.tier, durationMs, queryType, rowCount)
 			);
@@ -1690,14 +1971,16 @@ END $$;`;
 						queueName: info.queueName,
 					}));
 					await sendDdlToReplicas(env, clientId, sql, refs);
+					this.doState.waitUntil(this.captureSchema(clientId, db).catch(() => {}));
 				} catch (err: any) {
 					console.error(`[ddl-replicate] failed: ${err.message}`);
 				}
 			}
 
 			this.doState.waitUntil(
-				(this.env as Env).PG_STAT_QUEUE.send({ clientId, db, tier: this.tier })
+				(isInternal ? Promise.resolve() : (this.env as Env).PG_STAT_QUEUE.send({ clientId, db, tier: this.tier }))
 			);
+			this.doState.waitUntil(this.markRuntimeAlive());
 
 			return Response.json(parsed, {
 				headers: diskInfo ? {
@@ -1708,12 +1991,99 @@ END $$;`;
 			});
 		} catch (err: any) {
 			const durationMs = Math.round(performance.now() - bridgeStart);
-			writeQueryMetric(this.env as any, clientId, this.tier, 'error', durationMs, 0, sql);
+			if (!isInternal) {
+				writeQueryMetric(this.env as any, clientId, this.tier, 'error', durationMs, 0, sql);
+			}
 			this.doState.waitUntil(
 				recordUsageDirect((this.env as Env).DB, billingClientId, this.tier, durationMs, 'error', 0)
 			);
 			return Response.json({ error: err.message }, { status: 500 });
 		}
+	}
+
+	// ─── Schema Snapshot (R2) ───────────────────────────────────────
+
+	private schemaR2Key(clientId: string): string {
+		return `clients/${clientId}/schema.json`;
+	}
+
+	private async handleGetSchema(): Promise<Response> {
+		try {
+			const result = await this.doState.storage.get<any>('provision_result');
+			if (!result) return Response.json({ tables: [], capturedAt: null });
+			const clientId = result.clientId as string;
+			const env = this.env as Env;
+			const obj = await env.ARCHIVE.get(this.schemaR2Key(clientId));
+			if (!obj) return Response.json({ tables: [], capturedAt: null });
+			const schema = await obj.json();
+			return Response.json(schema);
+		} catch {
+			return Response.json({ tables: [], capturedAt: null });
+		}
+	}
+
+	private async handleRefreshSchema(): Promise<Response> {
+		try {
+			const result = await this.doState.storage.get<any>('provision_result');
+			if (!result) return Response.json({ error: 'Not provisioned' }, { status: 400 });
+			const clientId = result.clientId as string;
+			const db = result.user || 'podgres';
+			const schema = await this.captureSchema(clientId, db);
+			return Response.json(schema);
+		} catch (err: any) {
+			return Response.json({ error: err.message }, { status: 500 });
+		}
+	}
+
+	private async captureSchema(clientId: string, db: string): Promise<any> {
+		const tablesSql = `
+			SELECT c.relname, GREATEST(c.reltuples, 0)::bigint AS est_rows
+			FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE c.relkind = 'r' AND n.nspname = 'public'
+			ORDER BY relname
+		`;
+		const tablesRes = await this.execSqlBridge(tablesSql, db);
+		const tableRows: any[] = tablesRes?.rows ?? [];
+
+		const tables = [];
+		for (const t of tableRows) {
+			const metaSql = `
+				SELECT
+					c.column_name, c.data_type, c.is_nullable, c.column_default,
+					CASE WHEN k.column_name IS NOT NULL THEN true ELSE false END AS is_pk
+				FROM information_schema.columns c
+				LEFT JOIN information_schema.key_column_usage k
+					ON k.table_schema = c.table_schema AND k.table_name = c.table_name AND k.column_name = c.column_name
+					AND k.constraint_name IN (
+						SELECT constraint_name FROM information_schema.table_constraints
+						WHERE table_schema = 'public' AND table_name = '${t.relname.replace(/'/g, "''")}' AND constraint_type = 'PRIMARY KEY'
+					)
+				WHERE c.table_schema = 'public' AND c.table_name = '${t.relname.replace(/'/g, "''")}'
+				ORDER BY c.ordinal_position
+			`;
+			const metaRes = await this.execSqlBridge(metaSql, db);
+			const cols: any[] = metaRes?.rows ?? [];
+			tables.push({
+				name: t.relname,
+				estimatedRows: Number(t.est_rows),
+				columns: cols.map(({ is_pk, ...rest }) => ({ ...rest, isPk: is_pk === true || is_pk === 'true' })),
+			});
+		}
+
+		const schema = { tables, capturedAt: new Date().toISOString() };
+		const env = this.env as Env;
+		await env.ARCHIVE.put(this.schemaR2Key(clientId), JSON.stringify(schema), {
+			httpMetadata: { contentType: 'application/json' },
+		});
+		return schema;
+	}
+
+	private async execSqlBridge(sql: string, db: string): Promise<any> {
+		const file = JSON.stringify({ sql, params: [] });
+		await this.writeFile('/tmp/schema_query.json', file);
+		const res = await this.exec(`/usr/local/bin/sql-bridge -file /tmp/schema_query.json -db ${db} -timeout 15`);
+		if (res.exitCode !== 0) return null;
+		return JSON.parse(res.stdout.trim());
 	}
 
 	/**
@@ -2056,6 +2426,8 @@ END $$;`;
 
 	private async measureAndRecordStorage(clientId: string, dbUser: string): Promise<void> {
 		try {
+			// Whole-database size — includes catalogs/indexes; represents what the
+			// database actually occupies on disk for this sandbox.
 			const res = await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -d ${dbUser} -tAc 'SELECT pg_database_size(current_database());'"`);
 			const bytes = parseInt(res.stdout.trim(), 10);
 			if (!isNaN(bytes) && bytes > 0) {
@@ -2164,7 +2536,8 @@ END $$;`;
 		const hours = parseInt(url.searchParams.get('hours') || '24');
 
 		const db = (this.env as Env).DB;
-		const summary = await getUsageSummary(db, result.clientId);
+		const summary: any = await getUsageSummary(db, result.clientId);
+		summary.uptime = await getUptimeSummary(db, result.clientId);
 
 		const tierConfig = TIERS[this.tier as Tier] || TIERS.free;
 		const disk = await this.measureDiskUsage();
@@ -2176,6 +2549,21 @@ END $$;`;
 			limitMB: tierConfig.diskMB,
 			warning: diskPercent >= 80 ? `Disk usage at ${diskPercent}% — writes may be paused at 95%` : null,
 		};
+
+		// Table count via direct sql-bridge (NOT /query path — never billed, no extra wake:
+		// this handler only runs when the DO is already awake for the usage read itself).
+		try {
+			const dbName = result.user || 'podgres';
+			const file = JSON.stringify({ sql: "SELECT count(*)::int AS count FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'", params: [] });
+			await this.writeFile('/tmp/table_count.json', file);
+			const res = await this.exec(`/usr/local/bin/sql-bridge -file /tmp/table_count.json -db ${dbName} -timeout 5`);
+			if (res.exitCode === 0) {
+				const parsed = JSON.parse(res.stdout.trim());
+				summary.tableCount = parsed?.rows?.[0]?.count ?? 0;
+			}
+		} catch {
+			summary.tableCount = null;
+		}
 
 		return Response.json(summary);
 	}
@@ -2248,6 +2636,250 @@ END $$;`;
 			r2Key,
 			masked: mask?.map((m) => `${m.table}(${m.columns.join(',')})`) || [],
 		});
+	}
+
+	/**
+	 * PITR Branch — Restore database to a specific point in time.
+	 *
+	 * Flow:
+	 * 1. Validate timestamp format (ISO 8601)
+	 * 2. pgBackRest restore to temporary data directory at target timestamp
+	 * 3. Start temporary PG instance on different port
+	 * 4. pg_dump the restored database
+	 * 5. Store dump in R2
+	 * 6. Clean up temporary files
+	 *
+	 * @param request - POST body: { name: string, timestamp: string }
+	 * @returns { name, sizeMB, r2Key, timestamp } on success
+	 */
+	private async handlePitrBranch(request: Request): Promise<Response> {
+		const provisionConfig = await this.doState.storage.get<any>('provision_config');
+		const clientId = provisionConfig?.clientId;
+		if (!clientId) return Response.json({ error: 'Not provisioned' }, { status: 400 });
+
+		const { name, timestamp } = await request.json() as { name: string; timestamp: string };
+		if (!name || !timestamp) {
+			return Response.json({ error: 'name and timestamp are required' }, { status: 400 });
+		}
+
+		// Validate timestamp format (ISO 8601 or PostgreSQL format)
+		const tsDate = new Date(timestamp);
+		if (isNaN(tsDate.getTime())) {
+			return Response.json({ error: 'Invalid timestamp format. Use ISO 8601 (e.g., 2026-08-06T18:57:00Z)' }, { status: 400 });
+		}
+
+		// Convert to PostgreSQL timestamp format
+		const pgTimestamp = tsDate.toISOString().replace('T', ' ').replace('Z', '');
+
+		console.log(`[pitr] Starting PITR restore for ${clientId} to ${pgTimestamp}`);
+
+		const PITR_TEMP_DIR = `/tmp/pitr_${Date.now()}`;
+		const PITR_PGDATA = `${PITR_TEMP_DIR}/PGDATA`;
+		const PITR_PORT = 5499; // Use different port to avoid conflicts
+		const tmpPath = `/tmp/branch_${name.replace(/[^a-z0-9_-]/gi, '_')}.tar`;
+
+		try {
+			// 1. Setup pgBackRest config
+			await this.setupPgBackRestConfig(clientId);
+
+			// 2. Create temporary directory owned by postgres
+			await this.exec(`mkdir -p ${PITR_PGDATA}`);
+			await this.exec(`chown -R postgres:postgres ${PITR_TEMP_DIR}`);
+
+			// 3. pgBackRest restore to timestamp
+			console.log(`[pitr] Restoring pgBackRest to timestamp ${pgTimestamp}`);
+			const restoreResult = await this.exec(
+				`su postgres -c "pgbackrest --stanza=podgres --delta --force --type=time --target='${pgTimestamp}' --target-action=promote --pg1-path=${PITR_PGDATA} restore"`
+			);
+			if (restoreResult.exitCode !== 0) {
+				const err = restoreResult.stderr || restoreResult.stdout || 'unknown error';
+				console.error(`[pitr] pgBackRest restore failed: ${err}`);
+				return Response.json({ error: `PITR restore failed: ${err}` }, { status: 500 });
+			}
+			console.log(`[pitr] pgBackRest restore ok`);
+
+			// 4. Patch postgresql.conf for temp instance (restore writes data_directory=
+			//    pointing at original PGDATA — we override via pg_ctl -D, so strip it)
+			const existingConf = await this.exec(`cat ${PITR_PGDATA}/postgresql.conf`).then(r => r.stdout || '');
+			const updatedConf = existingConf
+				.replace(/^data_directory\s*=.*/m, `#data_directory = '${PITR_PGDATA}'`)
+				.replace(/^port\s*=.*/m, `port = ${PITR_PORT}`)
+				.replace(/^listen_addresses\s*=.*/m, `listen_addresses = '127.0.0.1'`)
+				.replace(/^unix_socket_directories\s*=.*/m, `unix_socket_directories = '/tmp'`);
+			await this.writeFile(`${PITR_PGDATA}/postgresql.conf`, updatedConf);
+
+			// 5. Start temporary PG instance
+			console.log(`[pitr] Starting temporary PG on port ${PITR_PORT}`);
+			const pgStart = await this.exec(
+				`su - postgres -c "pg_ctl -D ${PITR_PGDATA} -l /tmp/pitr_pg.log -o '-p ${PITR_PORT} -k /tmp' start"`
+			);
+			if (pgStart.exitCode !== 0) {
+				const pgLog = await this.exec('cat /tmp/pitr_pg.log 2>/dev/null || echo "no pg log"');
+				return Response.json({ error: `Failed to start temp PG: ${pgLog.stdout?.trim() || pgStart.stderr}` }, { status: 500 });
+			}
+
+			// 6. Wait for PG to be ready
+			for (let i = 0; i < 30; i++) {
+				const ready = await this.exec(`su - postgres -c "pg_isready -h 127.0.0.1 -p ${PITR_PORT} -q && echo ready || echo waiting"`);
+				if (ready.stdout.trim() === 'ready') break;
+				await new Promise(r => setTimeout(r, 1000));
+			}
+
+			// 7. Repair sequences (same as normal restore)
+			await this.repairSequencesForPitr(PITR_PORT);
+
+			// 8. pg_dump the restored database
+			const db = provisionConfig?.database || 'podgres';
+			console.log(`[pitr] Dumping database ${db}`);
+			const dump = await this.exec(
+				`su - postgres -c "pg_dump -h 127.0.0.1 -p ${PITR_PORT} -U postgres -d ${db} --inserts --no-owner --no-privileges -f '${tmpPath}'"`
+			);
+			if (dump.exitCode !== 0) {
+				return Response.json({ error: `pg_dump failed: ${dump.stderr || dump.stdout}` }, { status: 500 });
+			}
+
+			// 9. Get file size
+			const sizeResult = await this.exec(`stat -c%s '${tmpPath}'`);
+			const sizeBytes = parseInt(sizeResult.stdout.trim(), 10) || 0;
+			const sizeMB = Math.round((sizeBytes / (1024 * 1024)) * 10) / 10;
+
+			// 10. Read and store in R2
+			const fileResult = await this.readFile(tmpPath, { encoding: 'none' });
+			const reader = fileResult.content.getReader();
+			const chunks: Uint8Array[] = [];
+			let totalLen = 0;
+			while (true) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				chunks.push(value);
+				totalLen += value.length;
+			}
+			const buf = new Uint8Array(totalLen);
+			let offset = 0;
+			for (const chunk of chunks) {
+				buf.set(chunk, offset);
+				offset += chunk.length;
+			}
+
+			const env = this.env as Env;
+			const r2Key = `${clientId}/${name}.tar`;
+			await env.BRANCHES.put(r2Key, buf as any, {
+				httpMetadata: { contentType: 'text/plain' },
+			});
+
+			console.log(`[pitr] PITR branch '${name}' ready (${sizeMB}MB) at ${pgTimestamp}`);
+
+			return Response.json({
+				name,
+				sizeMB,
+				r2Key,
+				timestamp: pgTimestamp,
+				message: `Database restored to ${pgTimestamp}`,
+			});
+
+		} catch (err: any) {
+			console.error(`[pitr] Error: ${err.message}`);
+			return Response.json({ error: `PITR failed: ${err.message}` }, { status: 500 });
+		} finally {
+			// 11. Cleanup: stop temp PG, remove temp files
+			await this.exec(`su - postgres -c "pg_ctl -D ${PITR_PGDATA} -m fast stop" 2>/dev/null`).catch(() => {});
+			await this.exec(`rm -rf ${PITR_TEMP_DIR} '${tmpPath}' 2>/dev/null`).catch(() => {});
+			console.log(`[pitr] Cleanup done`);
+		}
+	}
+
+	private async handlePitrRestore(request: Request): Promise<Response> {
+		const provisionConfig = await this.doState.storage.get<any>('provision_config');
+		const clientId = provisionConfig?.clientId;
+		if (!clientId) return Response.json({ error: 'Not provisioned' }, { status: 400 });
+
+		const { timestamp } = await request.json() as { timestamp: string };
+		if (!timestamp) return Response.json({ error: 'timestamp is required' }, { status: 400 });
+
+		const tsDate = new Date(timestamp);
+		if (isNaN(tsDate.getTime())) {
+			return Response.json({ error: 'Invalid timestamp format. Use ISO 8601' }, { status: 400 });
+		}
+		const pgTimestamp = tsDate.toISOString().replace('T', ' ').replace('Z', '');
+
+		console.log(`[pitr-restore] Restoring database ${clientId} to ${pgTimestamp}`);
+
+		try {
+			await this.ensurePostgres(clientId);
+			await this.setupPgBackRestConfig(clientId);
+
+			// 1. Stop PG gracefully
+			console.log(`[pitr-restore] Stopping PostgreSQL`);
+			await this.exec(`su - postgres -c "pg_ctl -D ${PGDATA} -m fast stop"`);
+			await new Promise(r => setTimeout(r, 2000));
+
+			// 2. pgBackRest restore to timestamp on main PGDATA
+			console.log(`[pitr-restore] Restoring pgBackRest to ${pgTimestamp}`);
+			const restoreResult = await this.exec(
+				`su postgres -c "pgbackrest --stanza=podgres --delta --force --type=time --target='${pgTimestamp}' --target-action=promote --pg1-path=${PGDATA} restore"`
+			);
+			if (restoreResult.exitCode !== 0) {
+				const err = restoreResult.stderr || restoreResult.stdout || 'unknown';
+				console.error(`[pitr-restore] pgBackRest restore failed: ${err}`);
+				// Try to start PG with old data anyway
+				await this.exec(`su - postgres -c "pg_ctl -D ${PGDATA} -l /tmp/pg.log start"`);
+				return Response.json({ error: `Restore failed: ${err}` }, { status: 500 });
+			}
+			console.log(`[pitr-restore] pgBackRest restore ok`);
+
+			// 3. Patch postgresql.conf (restore may overwrite settings)
+			await this.writeFile(`${PGDATA}/postgresql.conf`, generatePostgresConf(clientId, this.tuneConfig, { readOnly: false }));
+			await this.exec(`chown postgres:postgres ${PGDATA}/postgresql.conf`);
+
+			// 4. Restart PG
+			console.log(`[pitr-restore] Starting PostgreSQL`);
+			await this.exec(`su - postgres -c "pg_ctl -D ${PGDATA} -l /tmp/pg.log start"`);
+
+			// 5. Wait for PG to be ready
+			for (let i = 0; i < 30; i++) {
+				const ready = await this.exec(`su - postgres -c "pg_isready -h 127.0.0.1 -p ${PG_PORT} -q && echo ready || echo waiting"`);
+				if (ready.stdout.trim() === 'ready') break;
+				await new Promise(r => setTimeout(r, 1000));
+			}
+
+			// 6. Repair sequences
+			await this.repairSequences();
+
+			console.log(`[pitr-restore] Database restored to ${pgTimestamp}`);
+			return Response.json({ status: 'restored', timestamp: pgTimestamp });
+		} catch (err: any) {
+			console.error(`[pitr-restore] Error: ${err.message}`);
+			// Try to start PG anyway
+			await this.exec(`su - postgres -c "pg_ctl -D ${PGDATA} -l /tmp/pg.log start"`).catch(() => {});
+			return Response.json({ error: err.message }, { status: 500 });
+		}
+	}
+
+	/**
+	 * Repair sequences for PITR restore (same as repairSequences but on a different port).
+	 */
+	private async repairSequencesForPitr(port: number): Promise<void> {
+		const sql = `DO $$
+DECLARE r record;
+BEGIN
+  FOR r IN
+    SELECT n.nspname AS sch, c.relname AS tbl, a.attname AS col, s.relname AS seq
+    FROM pg_class s
+    JOIN pg_depend d ON d.objid = s.oid AND d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass
+    JOIN pg_class c ON d.refobjid = c.oid
+    JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = d.refobjsubid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE s.relkind = 'S' AND a.attnum > 0
+  LOOP
+    EXECUTE format('SELECT setval(%L, GREATEST(COALESCE((SELECT max(%I) FROM %I.%I), 1), 1), true)',
+      r.sch || '.' || r.seq, r.col, r.sch, r.tbl);
+  END LOOP;
+END $$;`;
+		await this.writeFile('/tmp/repair_seq_pitr.sql', sql);
+		const res = await this.exec(`su - postgres -c "psql -h 127.0.0.1 -p ${port} -U postgres -d podgres -v ON_ERROR_STOP=1 -f /tmp/repair_seq_pitr.sql"`);
+		if (res.exitCode !== 0) {
+			console.error(`[pitr] Sequence repair failed: ${res.stderr || res.stdout}`);
+		}
 	}
 
 	private async handleRebuild(): Promise<Response> {

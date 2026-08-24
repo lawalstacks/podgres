@@ -29,6 +29,7 @@ export class PodgresDO extends DurableObject<Env> {
 		if (existing.length > 0 && existing[0].status !== 'deleted') {
 			return Response.json({
 				id: existing[0].id,
+				clientId: existing[0].clientId,
 				connectionString: existing[0].connectionString,
 				status: existing[0].status,
 			});
@@ -86,15 +87,15 @@ export class PodgresDO extends DurableObject<Env> {
 			await db.insert(credits).values({
 				id: crypto.randomUUID(),
 				clientId,
-				balanceUsd: tier === 'free' ? 0 : 10,
+				balanceUsd: 0,
 				totalSpent: 0,
 			});
 
 			// Billing gate (canRunQuery) reads podgres_balances, NOT credits — a fresh
 			// client seeded only into credits started life blocked with "Balance
 			// depleted". Mirror the credit into balances so provisioning yields a
-			// usable client (10 free USD for paid tiers, 0 for free).
-			const seedBalance = tier === 'free' ? 0 : 10;
+			// usable client.
+			const seedBalance = 0;
 			const monthKey = `${new Date().getUTCFullYear()}-${String(new Date().getUTCMonth() + 1).padStart(2, '0')}`;
 			await db
 				.insert(balances)

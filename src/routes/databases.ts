@@ -4,7 +4,7 @@ import { createDb, databases, desc, eq, ne, and, replicas, replicaState } from '
 import type { Env, Region } from '../types';
 import { getSandboxNamespace, getSandboxStub, createReplicaQueue, deleteReplicaQueue } from '../helpers';
 import { triggerReplicaRebuild } from '../rebuild';
-import { TIER_FEATURES } from '../tiers';
+import { TIERS, PRICING, TIER_FEATURES, TIER_META, TIER_LIST } from '../tiers';
 
 /**
  * Database Management API Routes
@@ -113,9 +113,77 @@ app.post('/databases/:clientId/stop', async (c) => {
 		const clientId = c.req.param('clientId');
 		const { stub } = await getSandboxStub(c.env, clientId);
 		const response = await stub.fetch('http://do/stop', { method: 'POST' });
+		if (response.ok) {
+			const db = createDb(c.env.DB);
+			await db.update(databases).set({ status: 'stopped', updatedAt: new Date() }).where(eq(databases.clientId, clientId));
+		}
 		return response as any;
 	} catch (err: any) {
 		return c.json({ error: err.message }, 404);
+	}
+});
+
+app.post('/databases/:clientId/start', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const db = createDb(c.env.DB);
+		const row = await db.select().from(databases).where(eq(databases.clientId, clientId)).limit(1);
+		if (row.length === 0) return c.json({ error: 'Not found' }, 404);
+
+		// Wake the DO — ensurePostgres inside the DO will cold-boot Postgres on next query
+		const { stub } = await getSandboxStub(c.env, clientId);
+		await stub.fetch('http://do/ping');
+
+		// Update D1 status
+		await db.update(databases).set({ status: 'active', updatedAt: new Date() }).where(eq(databases.clientId, clientId));
+
+		return c.json({ status: 'active' });
+	} catch (err: any) {
+		return c.json({ error: err.message }, 500);
+	}
+});
+
+// Truthful runtime status: DO storage flag + heartbeat freshness.
+// Ping wakes the DO *object* (~ms) but never boots Postgres.
+app.get('/databases/:clientId/status', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const db = createDb(c.env.DB);
+		const row = await db.select({ status: databases.status, tier: databases.tier }).from(databases).where(eq(databases.clientId, clientId)).limit(1);
+		if (row.length === 0) return c.json({ error: 'Not found' }, 404);
+
+		let runtimeState: string | null = null;
+		let lastSeenAt: number | null = null;
+		try {
+			const { stub } = await getSandboxStub(c.env, clientId);
+			const resp = await Promise.race([
+				stub.fetch('http://do/ping'),
+				new Promise<Response>((_, rej) => setTimeout(() => rej(new Error('timeout')), 3000)),
+			]);
+			if (resp?.ok) {
+				const body: any = await resp.json();
+				runtimeState = body.state ?? null;
+				lastSeenAt = body.last_seen_at ?? null;
+			}
+		} catch {
+			// DO unreachable → container certainly gone
+			runtimeState = null;
+		}
+
+		// Freshness window = max(sleepAfter of tier, 10m floor)
+		const sleepMap: Record<string, number> = { free: 30 * 60_000, starter: 30 * 60_000, pro: 120 * 60_000, business: 24 * 60 * 60_000, enterprise: Infinity };
+		const staleAfter = Math.max(sleepMap[row[0].tier] ?? 30 * 60_000, 10 * 60_000);
+
+		let status: string;
+		if (row[0].status === 'provisioning') status = 'provisioning';
+		else if (row[0].status === 'stopped' || runtimeState === 'stopped') status = 'stopped';
+		else if (row[0].status === 'active' && lastSeenAt && Date.now() - lastSeenAt <= staleAfter) status = 'active';
+		else if (row[0].status === 'active') status = 'active';
+		else status = 'stopped';
+
+		return c.json({ clientId, status, runtimeState, lastSeenAt });
+	} catch (err: any) {
+		return c.json({ error: err.message }, 500);
 	}
 });
 
@@ -131,6 +199,30 @@ app.get('/databases/:clientId/metrics', async (c) => {
 	try {
 		const clientId = c.req.param('clientId');
 		const period = c.req.query('period') || '1';
+		const from = c.req.query('from');
+		const to = c.req.query('to');
+		const all = c.req.query('all');
+
+		// Time-range modes: all=true → no bounds; from+to → absolute window;
+		// otherwise relative `period` hours (legacy, default 1).
+		let timeFilter: string;
+		let range: Record<string, unknown>;
+		if (all === 'true' || all === '1') {
+			timeFilter = '';
+			range = { mode: 'all' };
+		} else if (from && to) {
+			const f = new Date(from);
+			const t = new Date(to);
+			if (isNaN(f.getTime()) || isNaN(t.getTime())) {
+				return c.json({ error: 'Invalid from/to — use ISO 8601 or epoch ms' }, 400);
+			}
+			timeFilter = `AND timestamp >= FROM_UNIXTIME(${Math.floor(f.getTime() / 1000)}) AND timestamp <= FROM_UNIXTIME(${Math.floor(t.getTime() / 1000)})`;
+			range = { mode: 'custom', from: f.toISOString(), to: t.toISOString() };
+		} else {
+			const p = Math.min(Math.max(parseInt(period, 10) || 1, 1), 720);
+			timeFilter = `AND timestamp > now() - INTERVAL '${p}' HOUR`;
+			range = { mode: 'relative', periodHours: p };
+		}
 
 		const [aeResp, slowestResp, r2Obj] = await Promise.all([
 			fetch(
@@ -141,7 +233,7 @@ app.get('/databases/:clientId/metrics', async (c) => {
 						Authorization: `Bearer ${c.env.CLOUDFLARE_API_TOKEN}`,
 						'Content-Type': 'application/json',
 					},
-					body: `SELECT count() AS queries, avg(double1) AS avg_latency_ms, max(double1) AS max_latency_ms, min(double1) AS min_latency_ms, countIf(blob3 = 'error') AS errors, countIf(blob3 = 'read') AS reads, countIf(blob3 = 'write') AS writes, countIf(blob3 = 'multi') AS multi FROM podgres_metrics WHERE blob1 = '${clientId}' AND timestamp > now() - INTERVAL '${period}' HOUR`,
+					body: `SELECT count() AS queries, avg(double1) AS avg_latency_ms, max(double1) AS max_latency_ms, min(double1) AS min_latency_ms, countIf(blob3 = 'error') AS errors, countIf(blob3 = 'read') AS reads, countIf(blob3 = 'write') AS writes, countIf(blob3 = 'multi') AS multi FROM podgres_metrics WHERE blob1 = '${clientId}' ${timeFilter}`,
 				},
 			),
 			fetch(
@@ -152,7 +244,7 @@ app.get('/databases/:clientId/metrics', async (c) => {
 						Authorization: `Bearer ${c.env.CLOUDFLARE_API_TOKEN}`,
 						'Content-Type': 'application/json',
 					},
-					body: `SELECT blob3 AS query_type, blob4 AS fingerprint, double1 AS duration_ms, double2 AS row_count, timestamp FROM podgres_metrics WHERE blob1 = '${clientId}' AND timestamp > now() - INTERVAL '${period}' HOUR LIMIT 250`,
+					body: `SELECT blob3 AS query_type, blob4 AS fingerprint, double1 AS duration_ms, double2 AS row_count, timestamp FROM podgres_metrics WHERE blob1 = '${clientId}' ${timeFilter} LIMIT 250`,
 				},
 			),
 			c.env.ARCHIVE.get(`clients/${clientId}/pg_stat_cache.json`),
@@ -185,6 +277,7 @@ app.get('/databases/:clientId/metrics', async (c) => {
 		return c.json({
 			clientId,
 			period: `${period}h`,
+			range,
 			queries: row.queries ?? 0,
 			avgLatencyMs: Math.round((row.avg_latency_ms ?? 0) * 100) / 100,
 			maxLatencyMs: Math.round((row.max_latency_ms ?? 0) * 100) / 100,
@@ -198,6 +291,160 @@ app.get('/databases/:clientId/metrics', async (c) => {
 		});
 	} catch (err: any) {
 		return c.json({ error: err.message }, 500);
+	}
+});
+
+// Query statistics history — append-only hourly deltas in R2.
+// Pagination model: span = hours per page (default 24), offset = pages back in time.
+app.get('/databases/:clientId/query-stats', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const span = Math.min(Math.max(parseInt(c.req.query('span') || '24', 10) || 24, 1), 720);
+		const offset = Math.max(parseInt(c.req.query('offset') || '0', 10) || 0, 0);
+
+		const prefix = `clients/${clientId}/pg_stat/h/`;
+		const listed = await c.env.ARCHIVE.list({ prefix, limit: 1000 });
+		// Keys are ISO-timestamped → lexicographic sort = chronological
+		const keys = listed.objects.map((o: any) => o.key).sort().reverse(); // newest first
+
+		const startIdx = offset * span;
+		const sliceKeys = keys.slice(startIdx, startIdx + span);
+
+		const merged = new Map<string, any>();
+		await Promise.all(sliceKeys.map(async (key: string) => {
+			try {
+				const obj = await c.env.ARCHIVE.get(key);
+				if (!obj) return;
+				const arr: any[] = await obj.json();
+				for (const d of Array.isArray(arr) ? arr : []) {
+					const qid = String(d.queryid);
+					const e = merged.get(qid);
+					if (e) {
+						e.calls += d.calls ?? 0;
+						e.total_ms = Math.round((e.total_ms + (d.total_ms ?? 0)) * 100) / 100;
+						e.rows += d.rows ?? 0;
+					} else {
+						merged.set(qid, { queryid: qid, query: d.query ?? '', calls: d.calls ?? 0, total_ms: d.total_ms ?? 0, rows: d.rows ?? 0 });
+					}
+				}
+			} catch {
+				// skip unreadable hour file
+			}
+		}));
+
+		const rows = [...merged.values()]
+			.sort((a: any, b: any) => b.total_ms - a.total_ms)
+			.slice(0, 25)
+			.map((r) => ({ ...r, mean_ms: r.calls > 0 ? Math.round((r.total_ms / r.calls) * 100) / 100 : 0 }));
+
+		return c.json({
+			clientId,
+			span,
+			offset,
+			totalHours: keys.length,
+			hasMore: startIdx + sliceKeys.length < keys.length,
+			windowStart: sliceKeys[sliceKeys.length - 1]?.slice(prefix.length, -5) ?? null,
+			windowEnd: sliceKeys[0]?.slice(prefix.length, -5) ?? null,
+			rows,
+		});
+	} catch (err: any) {
+		return c.json({ error: err.message }, 500);
+	}
+});
+
+app.get('/databases/:clientId/backups', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const prefix = `backups/${clientId}/`;
+		const listed = await c.env.BRANCHES.list({ prefix, limit: 100 });
+		const rows = (listed.objects ?? []).map((obj: any) => {
+			const filename = obj.key.slice(prefix.length);
+			const label = filename.replace(/\.tar$/, '');
+			const sizeBytes = obj.size ?? 0;
+			return {
+				label,
+				type: 'full',
+				startedAt: obj.uploaded ?? null,
+				durationSec: null,
+				sizeMB: Math.round((sizeBytes / (1024 * 1024)) * 10) / 10,
+				r2Key: obj.key,
+			};
+		}).sort((a: any, b: any) => (b.startedAt ?? '').localeCompare(a.startedAt ?? ''));
+		return c.json({ backups: rows });
+	} catch (err: any) {
+		return c.json({ backups: [] });
+	}
+});
+
+app.post('/databases/:clientId/backup', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const db = createDb(c.env.DB);
+		const row = await db.select().from(databases).where(eq(databases.clientId, clientId)).limit(1);
+		if (row.length === 0) return c.json({ error: 'Not found' }, 404);
+		if (row[0].status !== 'active') return c.json({ error: `Database is ${row[0].status}` }, 400);
+
+		const { stub } = await getSandboxStub(c.env, clientId);
+		const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+		const auth = c.req.header('Authorization');
+		if (auth) headers['Authorization'] = auth;
+		const response = await stub.fetch('http://do/backup', { method: 'POST', headers });
+		return response as any;
+	} catch (err: any) {
+		return c.json({ error: err.message }, 404);
+	}
+});
+
+app.get('/databases/:clientId/backups/download', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const db = createDb(c.env.DB);
+		const row = await db.select().from(databases).where(eq(databases.clientId, clientId)).limit(1);
+		if (row.length === 0) return c.json({ error: 'Not found' }, 404);
+		if (row[0].status !== 'active') return c.json({ error: `Database is ${row[0].status}` }, 400);
+
+		const label = c.req.query('label');
+		if (!label) return c.json({ error: 'label query param required' }, 400);
+
+		const r2Key = `backups/${clientId}/${label}.tar`;
+		const obj = await c.env.BRANCHES.get(r2Key);
+		if (!obj) return c.json({ error: 'Backup not found' }, 404);
+
+		return new Response(obj.body as any, {
+			headers: {
+				'Content-Type': 'application/octet-stream',
+				'Content-Disposition': `attachment; filename="${label}.dump"`,
+				'Content-Length': String(obj.size),
+			},
+		});
+	} catch (err: any) {
+		return c.json({ error: err.message }, 404);
+	}
+});
+
+app.post('/databases/:clientId/pitr-restore', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const { timestamp } = await c.req.json();
+		if (!timestamp) return c.json({ error: 'timestamp is required' }, 400);
+
+		const db = createDb(c.env.DB);
+		const row = await db.select().from(databases).where(eq(databases.clientId, clientId)).limit(1);
+		if (row.length === 0) return c.json({ error: 'Not found' }, 404);
+		if (row[0].status !== 'active') return c.json({ error: `Database is ${row[0].status}` }, 400);
+
+		const { stub } = await getSandboxStub(c.env, clientId);
+		const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+		const auth = c.req.header('Authorization');
+		if (auth) headers['Authorization'] = auth;
+		const response = await stub.fetch('http://do/pitr-restore', {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ timestamp }),
+		});
+		return response as any;
+	} catch (err: any) {
+		return c.json({ error: err.message }, 404);
 	}
 });
 
@@ -274,6 +521,42 @@ app.post('/databases/:clientId/query', async (c) => {
 	}
 });
 
+app.get('/databases/:clientId/schema', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const db = createDb(c.env.DB);
+		const row = await db.select().from(databases).where(eq(databases.clientId, clientId)).limit(1);
+		if (row.length === 0) return c.json({ error: 'Not found' }, 404);
+
+		const { stub } = await getSandboxStub(c.env, clientId);
+		const headers: Record<string, string> = {};
+		const auth = c.req.header('Authorization');
+		if (auth) headers['Authorization'] = auth;
+		const response = await stub.fetch('http://do/schema', { method: 'GET', headers });
+		return response as any;
+	} catch {
+		return c.json({ tables: [], capturedAt: null });
+	}
+});
+
+app.post('/databases/:clientId/schema/refresh', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const db = createDb(c.env.DB);
+		const row = await db.select().from(databases).where(eq(databases.clientId, clientId)).limit(1);
+		if (row.length === 0) return c.json({ error: 'Not found' }, 404);
+
+		const { stub } = await getSandboxStub(c.env, clientId);
+		const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+		const auth = c.req.header('Authorization');
+		if (auth) headers['Authorization'] = auth;
+		const response = await stub.fetch('http://do/schema/refresh', { method: 'POST', headers });
+		return response as any;
+	} catch (err: any) {
+		return c.json({ error: err.message }, 404);
+	}
+});
+
 app.post('/databases/:clientId/branches', async (c) => {
 	try {
 		const clientId = c.req.param('clientId');
@@ -333,6 +616,40 @@ app.get('/databases/:clientId/branches/:name/download', async (c) => {
 				'Content-Length': String(obj.size),
 			},
 		});
+	} catch (err: any) {
+		return c.json({ error: err.message }, 404);
+	}
+});
+
+/**
+ * POST /databases/:clientId/branches/:name/pitr
+ *
+ * PITR Branch — Restore database to a specific point in time.
+ * Accepts { timestamp: string } in ISO 8601 format.
+ * Returns branch metadata (name, sizeMB, r2Key, timestamp).
+ */
+app.post('/databases/:clientId/branches/:name/pitr', async (c) => {
+	try {
+		const clientId = c.req.param('clientId');
+		const name = c.req.param('name');
+		const { timestamp } = await c.req.json();
+		if (!timestamp) return c.json({ error: 'timestamp is required' }, 400);
+
+		const db = createDb(c.env.DB);
+		const row = await db.select().from(databases).where(eq(databases.clientId, clientId)).limit(1);
+		if (row.length === 0) return c.json({ error: 'Not found' }, 404);
+		if (row[0].status !== 'active') return c.json({ error: `Database is ${row[0].status}` }, 400);
+
+		const { stub } = await getSandboxStub(c.env, clientId);
+		const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+		const auth = c.req.header('Authorization');
+		if (auth) headers['Authorization'] = auth;
+		const response = await stub.fetch('http://do/pitr-branch', {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ name, timestamp }),
+		});
+		return response as any;
 	} catch (err: any) {
 		return c.json({ error: err.message }, 404);
 	}
@@ -763,6 +1080,30 @@ app.post('/databases/:clientId/replicas/:replicaId/query', async (c) => {
 	} catch (err: any) {
 		return c.json({ error: err.message }, 404);
 	}
+});
+
+// Public tier configuration — single source of truth from tiers.ts.
+// baseMonthlyUsd/includedUptimeHours are forward-compatible slots for a
+// future hybrid (base fee + included hours) pricing model; null today
+// except the free tier's 50 included hours.
+app.get('/tier-config', (c) => {
+	const tiers = Object.fromEntries(TIER_LIST.map((t) => {
+		const p = PRICING[t];
+		return [t, {
+			...TIERS[t],
+			pricing: {
+				label: p.label,
+				hourlyUsd: p.hourlyUsd,
+				dayPassUsd: p.dayPassUsd,
+				baseMonthlyUsd: null as number | null,
+				includedUptimeHours: t === 'free' ? p.freeHoursPerMonth : null as number | null,
+				marketingMonthlyUsd: TIER_META[t].price || null as number | null,
+				runRateMonthlyUsd: Math.round(p.hourlyUsd * 730 * 100) / 100,
+			},
+			features: TIER_FEATURES[t],
+		}];
+	}));
+	return c.json({ tiers });
 });
 
 export default app;

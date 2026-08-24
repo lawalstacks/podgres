@@ -372,8 +372,37 @@ export async function useFreeHour(
 	}
 }
 
-export async function recordComputeSession(
+/**
+ * Uptime accrued in the current UTC calendar month, from real compute
+ * session ledger rows — the same data that charges balances.
+ */
+export async function getUptimeSummary(
 	db: D1Database,
+	clientId: string,
+): Promise<{ hours: number; costUsd: number }> {
+	try {
+		const now = new Date();
+		const monthStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1);
+		const orm = drizzle(db);
+		const rows = await orm
+			.select({
+				totalMs: sql<number>`COALESCE(SUM(${computeHours.durationMs}), 0)`,
+				totalCost: sql<number>`COALESCE(SUM(${computeHours.costUsd}), 0)`,
+			})
+			.from(computeHours)
+			.where(sql`${computeHours.clientId} = ${clientId} AND ${computeHours.startedAt} >= ${monthStart}`);
+		const totalMs = Number(rows[0]?.totalMs ?? 0);
+		const totalCost = Number(rows[0]?.totalCost ?? 0);
+		return {
+			hours: Math.round((totalMs / 3_600_000) * 100) / 100,
+			costUsd: Math.round(totalCost * 1000) / 1000,
+		};
+	} catch {
+		return { hours: 0, costUsd: 0 };
+	}
+}
+
+export async function recordComputeSession(	db: D1Database,
 	clientId: string,
 	tier: string,
 	startedAt: number,

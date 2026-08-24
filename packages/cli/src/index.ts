@@ -40,6 +40,7 @@ async function main() {
   const list = hasFlag('list');
   const deleteBranch = parseFlag('delete');
   const reuse = hasFlag('reuse');
+  const pitr = parseFlag('pitr');
 
   // Merge flags
   const into = parseFlag('into');
@@ -108,7 +109,7 @@ async function main() {
     }
 
     case 'dev': {
-      const result = await dev(config, { branch, mask, list, delete: deleteBranch, reuse });
+      const result = await dev(config, { branch, mask, list, delete: deleteBranch, reuse, pitr });
       if (result.action === 'error') {
         console.error(`\x1b[31m[podgres]\x1b[0m ${result.message}`);
         process.exit(1);
@@ -201,6 +202,7 @@ Options:
   --list                      List local branches (dev only)
   --delete <name>             Delete a local branch (dev only)
   --reuse                     Reuse existing local branch (dev only)
+  --pitr <timestamp>          Restore to timestamp (ISO 8601, dev only)
   --into <target>             Target branch (merge only, default: main)
   --apply                     Apply migration (merge only, default: dry-run)
   --data                      Include data diffing (merge only)
@@ -228,6 +230,7 @@ Branch-to-Browser:
   podgres dev --list          # list local branches
   podgres dev --delete feat   # remove local branch
   podgres dev --branch feat --reuse   # reuse existing local copy
+  podgres dev --branch feat --pitr 2026-08-06T18:57:00Z  # restore to timestamp
 
 Merge:
   podgres merge --branch feat          # preview migration to main
