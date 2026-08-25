@@ -422,13 +422,28 @@ export default definePipeline({
 })
 ```
 
+**Three authoring surfaces — one pipeline definition.** CPP is deliberately not just for
+developers. The same pipeline can be built three ways:
+
+| Surface | Who it's for | How |
+|---|---|---|
+| **Visual canvas (no-code)** | Non-technical users: founders, ops, PMs, analysts | Drag-and-drop flow editor in the dashboard — pick a table, drop action cards (Validate, AI Tag, Webhook, Vectorize…), connect them, hit **Test** to run against sample data, then deploy. Schema auto-discovery means no SQL ever. Under the hood the canvas *generates* `podgres.yaml`; every deploy is versioned with one-click rollback |
+| **`podgres.yaml`** | Developers who live in git | Declarative config, reviewable in PRs — and it's the exact artifact the canvas produces, so both worlds stay in sync |
+| **`@podgres/pipeline` SDK** | Engineers with custom logic | Full TypeScript `definePipeline` when a step needs real code |
+
+Think "Zapier that lives inside your database" — but event-driven from WAL, sub-50 ms,
+and with the database's own transactional guarantees behind every action.
+
 **Status**: transport live; engine spec'd (~1 week): yaml parser, pipeline framework,
-nine actions, `@podgres/pipeline` SDK, Phase-10 visual editor (React Flow → generates YAML,
-test mode, version history).
+nine actions, `@podgres/pipeline` SDK, visual editor (React Flow scaffold, schema
+auto-discovery, action library, test mode with sample data, live execution logs +
+metrics, version history + rollback).
 
 **Competitive frame**: Supabase Realtime is pass-through only — processing means hand-writing
-Edge Functions; Neon needs Kafka+Debezium+Lambda; PlanetScale has no triggers. Podgres ships
-both the stream *and* the processor on infrastructure the database already runs on.
+Edge Functions; Neon needs Kafka+Debezium+Lambda; PlanetScale has no triggers. And nobody —
+not Zapier-connected anything — offers non-technical users a no-code pipeline editor that is
+*native to the database* with WAL-level events. Podgres ships both the stream *and* the
+processor, editable by the whole team, not just whoever holds the API keys.
 
 ---
 
@@ -457,6 +472,24 @@ Queues (CDC + WAL shipping), Containers (stateful PG).
 
 ## 5. The Moat — What No Other Platform Has
 
+### 5.0 Two flagships
+
+Every capability below matters, but **two features carry the brand** — they are what every
+post, talk, and landing page leads with:
+
+1. **BTB — Branch-to-Browser** (`podgres dev`): stream any cloud branch into a local
+   PGlite WASM instance, extensions auto-loaded, edit locally, **merge-back** generated DDL
+   safely to the cloud. No other provider has a local round-trip workflow.
+2. **CPP — Change Processing Pipeline**: WAL-sourced change streams (<50 ms, same container)
+   plus a per-table processing engine — validate, compute, sync, notify, transform,
+   conditional workflows, webhooks, audit, AI enrichment — authored three ways: a
+   **drag-and-drop canvas for non-technical users** ("Zapier inside your database"),
+   `podgres.yaml` for devs, and `@podgres/pipeline` SDK for custom code. Everyone else
+   is pass-through.
+
+Everything else (wire protocol over WS, scale-to-zero economics, vanilla PG) is *supporting*
+moat that makes the two flagships possible and defensible.
+
 Consolidated from `UNIQUE_FEATURES.md` (2026-07-25), updated for current status:
 
 | # | Capability | Podgres | Neon | Supabase | PlanetScale | Turso |
@@ -471,13 +504,50 @@ Consolidated from `UNIQUE_FEATURES.md` (2026-07-25), updated for current status:
 | 8 | **100% vanilla PostgreSQL** — real extensions, real wire, no Vitess/no custom storage layer | ✅ | ⚠️ custom pageserver | ✅ | ⚠️ Vitess | ❌ SQLite |
 
 **Positioning statement** (use verbatim):
-*Other serverless Postgres providers give you a database. Podgres gives you a database +
-local WASM sandboxes + a real-time engine + an AI data pipeline, on one connection string,
-with a free tier that scales honestly to zero.*
+*Other serverless Postgres providers give you a database. Podgres gives you Branch-to-Browser
+— production branches running locally in your browser — and CPP, a change-processing engine
+that turns every row change into actions before anyone else even sees it. Same Postgres,
+same connection string, a free tier that scales honestly to zero.*
 
 **Honest weaknesses** (credibility material for talks): replica promote/failover manual during
 beta; no TCP/Spectrum path yet (WS+HTTP only); smaller ecosystem than Supabase's; single-cloud
 (Cloudflare) by design — which is also the moat.
+
+### 5.1 Competitive AI Landscape (researched 2026-08)
+
+What "AI features" actually means across platforms today:
+
+| Platform | Vector store | Embeddings | Managed RAG | Agent/AI tooling |
+|---|---|---|---|---|
+| **Supabase** | pgvector (HNSW/IVFFlat), hybrid semantic+keyword | Open models (`gte-small`) in Edge Functions; BYO OpenAI/HF/LangChain | Headless Vector Search toolkit; doc-chat templates | LangChain/LlamaIndex guides |
+| **Neon (Lakebase)** | pgvector + **Lakebase Search** (`lakebase_vector`: IVF+RaBitQ, 1 B+ vectors, 50–100× faster builds than HNSW, scale-to-zero-safe object-storage indexes) + `lakebase_text` (BM25) | **Neon AI Gateway** (hosted open-weight models) | RAG starter kits, hybrid in one SQL query | **The aggressive one**: MCP server, Claude Code plugin, Cursor plugin, Copilot agents, Agent Skills, `app.build`, agents provision DBs via API with zero human login |
+| **MongoDB Atlas** | Atlas Vector Search (dedicated-tier pricing) | **Voyage AI** (acquired 2025, first-party embedding models) | Atlas retrieval in driver SDKs | Framework integrations |
+| **Xata** | Native `vector` type + KNN, keyword+vector hybrid | Built-in generation | Yes (search-first positioning) | LangChain |
+| **Turso** | Vectors natively in libSQL (`F32_BLOB`) | BYO | — | Embedded replicas story |
+| **PlanetScale** | ⚠️ MySQL/Vitess — no native vector story | ❌ | ❌ | ❌ |
+
+**Four patterns everyone converged on:**
+
+1. Vectors live in the OLTP database (Pinecone-style separation lost)
+2. Hybrid search (vector + BM25 fused in SQL) is table stakes
+3. Embeddings moved in-house — nobody wants your data sent to OpenAI
+4. The new battleground is **agents**, not developers (MCP servers are the #1 discovery channel)
+
+**How Podgres wins with BTB + CPP instead of copying:**
+
+- Neon needed custom storage-tier extensions to make vector search survive scale-to-zero.
+  Our answer is architectural: CPP's optional **Vectorize mirror** searches while the
+  container sleeps — no DB query at all. Different mechanism, same pain, ours also powers
+  realtime and processing.
+- Supabase's AI toolkit is assemble-it-yourself Edge Functions. CPP makes enrichment a
+  config line on infrastructure already running (WAL backbone).
+- BTB is untouched by anyone's AI roadmap — it's a *workflow* moat, not an *inference* moat,
+  and it's exactly what AI agents need: a safe local sandbox to test changes against real
+  data shape before applying.
+
+**Deliberately secondary** (track, don't chase — revisit after BTB/CPP ship):
+MCP server wrapping our existing HTTP/WS APIs (~1 wk), first-party `/ai/embed` endpoint
+(days), hybrid search recipe (pgvector + FTS helpers), dashboard SQL copilot via Workers AI.
 
 ---
 
@@ -503,6 +573,9 @@ beta; no TCP/Spectrum path yet (WS+HTTP only); smaller ecosystem than Supabase's
   Supabase-style ergonomics — see §3.7 Layer 1
 - **CPP engine** (~1 week): `podgres.yaml` parser, pipeline framework, nine action classes,
   `@podgres/pipeline` SDK — see §3.7 Layer 2
+- **CPP visual canvas** (~1–2 weeks): drag-and-drop flow editor for non-technical users —
+  schema auto-discovery, action library, sample-data test mode, live execution logs,
+  version history + rollback; generates the same `podgres.yaml` devs hand-write
 - Deploy + end-to-end verification sweep (provision → status → start/stop → backup →
   download → PITR → funding flow)
 
@@ -518,6 +591,7 @@ beta; no TCP/Spectrum path yet (WS+HTTP only); smaller ecosystem than Supabase's
 | **TCP endpoint** (Spectrum or tunnel) | psql-native crowd | cloudflared path exists today; evaluate Spectrum economics |
 | **Schema history UI** | Ships with DDL history | Timeline view fed by `ddl_log` + diffs |
 | **Backup schedules + retention policies** | Enterprise checkbox | Cron-driven pg_dump with per-tier retention |
+| **Secondary AI bets** (see §5.1) | Keep pace, don't chase | MCP server (~1 wk) · `/ai/embed` endpoint · hybrid search recipe · dashboard SQL copilot — all *after* BTB + CPP ship |
 
 ---
 
@@ -558,6 +632,7 @@ Ready-made narratives — each maps to a real fix in the codebase:
 | "LISTEN/NOTIFY at the edge: keeping the wire protocol honest" | Protocol engineering | §3.2, war story 2 |
 | "Scale-to-zero that actually zeroes: cold-start engineering" | Performance | §3.3, war story 3 |
 | "CDC without Kafka: WAL capture in the same container" | Real-time | §3.4, war story 4 |
+| "Zapier inside your database: no-code pipelines on WAL events" | No-code/non-technical audience | §3.7 Layer 2 canvas |
 | "Branch to browser: your production DB as a WASM file" | Demo-heavy | Moat #2/#3 |
 | "How we bill for serverless Postgres (and why per-query was wrong)" | Business+eng | §3.6, war story 9 |
 | "Read replicas on Queues: replication with no servers to run" | Beta launch post | §3.4 |
